@@ -1,0 +1,10 @@
+[package]
+name = "amtop"
+version = "0.1.0"
+edition = "2024"
+description = "A macOS terminal activity monitor for CPU, memory, and processes"
+
+[dependencies]
+ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29"] }
+crossterm = "0.29"
+libc = "0.2"
