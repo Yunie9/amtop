@@ -1,0 +1,101 @@
+name: Release
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag, for example v0.1.0
+        required: true
+        type: string
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: macos-15
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+
+    steps:
+      - name: Validate tag
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Expected a version tag such as v0.1.0"
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
+
+      - name: Build and package both architectures
+        shell: bash
+        run: |
+          version="$(cargo metadata --locked --no-deps --format-version 1 |
+            jq -er '.packages[] | select(.name == "amtop") | .version')"
+          if [[ "$TAG" != "v$version" ]]; then
+            echo "::error::Tag $TAG does not match Cargo package version $version"
+            exit 1
+          fi
+          git log -1 --format='Building %H'
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          cargo build --locked --release --target aarch64-apple-darwin --target x86_64-apple-darwin
+
+          mkdir -p "$RUNNER_TEMP/amtop-package" "$RUNNER_TEMP/amtop-assets"
+          for arch in aarch64 x86_64; do
+            binary="target/$arch-apple-darwin/release/amtop"
+            expected="$arch"
+            [[ "$arch" != aarch64 ]] || expected=arm64
+            test "$(lipo -archs "$binary")" = "$expected"
+            install -m 755 "$binary" "$RUNNER_TEMP/amtop-package/amtop"
+            COPYFILE_DISABLE=1 tar -czf "$RUNNER_TEMP/amtop-assets/amtop-$TAG-macos-$arch.tar.gz" \
+              -C "$RUNNER_TEMP/amtop-package" amtop
+          done
+
+      - name: Publish assets
+        shell: bash
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        working-directory: ${{ runner.temp }}/amtop-assets
+        run: |
+          packages=("amtop-$TAG-macos-aarch64.tar.gz" "amtop-$TAG-macos-x86_64.tar.gz")
+          if ! existing_assets="$(gh release view "$TAG" --json assets --jq '.assets[].name')"; then
+            shasum -a 256 "${packages[@]}" > SHA256SUMS
+            gh release create "$TAG" "${packages[@]}" SHA256SUMS --verify-tag \
+              --title "amtop $TAG" --generate-notes
+            exit 0
+          fi
+
+          # On retry, hash any package already attached to the release.
+          mkdir "$RUNNER_TEMP/amtop-existing"
+          missing=()
+          for package in "${packages[@]}"; do
+            if grep -Fxq "$package" <<< "$existing_assets"; then
+              gh release download "$TAG" --pattern "$package" --dir "$RUNNER_TEMP/amtop-existing"
+              cp "$RUNNER_TEMP/amtop-existing/$package" "$package"
+            else
+              missing+=("$package")
+            fi
+          done
+          shasum -a 256 "${packages[@]}" > SHA256SUMS
+          if grep -Fxq SHA256SUMS <<< "$existing_assets"; then
+            gh release download "$TAG" --pattern SHA256SUMS --dir "$RUNNER_TEMP/amtop-existing"
+            if ! cmp -s SHA256SUMS "$RUNNER_TEMP/amtop-existing/SHA256SUMS"; then
+              echo "::error::Existing SHA256SUMS disagrees with the release packages"
+              exit 1
+            fi
+          else
+            missing+=(SHA256SUMS)
+          fi
+          if (("${#missing[@]}" > 0)); then
+            gh release upload "$TAG" "${missing[@]}"
+          fi
