@@ -17,6 +17,7 @@ mod ui;
 #[cfg(target_os = "macos")]
 mod macos {
     use std::{
+        env,
         io::{self, Write},
         process::{Command, Stdio},
         sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
@@ -26,18 +27,27 @@ mod macos {
 
     use crossterm::{
         cursor::Show,
-        event::{self, Event, KeyEventKind},
+        event::{self, Event, KeyEventKind, MouseEventKind},
         execute,
+        style::Print,
         terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
     };
-    use ratatui::{Terminal, backend::CrosstermBackend, layout::Rect};
+    use ratatui::{
+        Terminal,
+        backend::CrosstermBackend,
+        layout::{Position, Rect},
+    };
 
     use crate::{
-        app::{Action, App, COPY_NOTICE_DURATION, signal_name},
+        app::{Action, App, COPY_NOTICE_DURATION},
         collect::{Collector, Snapshot, send_signal},
         kitty_graphics::KittyGraphics,
         terminal_probe, ui,
     };
+
+    // Request wheel and button reports in SGR format, without pointer motion reports.
+    const ENABLE_MOUSE_TRACKING: &str = "\x1b[?1000h\x1b[?1006h";
+    const DISABLE_MOUSE_TRACKING: &str = "\x1b[?1006l\x1b[?1000l";
 
     enum Update {
         Sample {
@@ -52,7 +62,12 @@ mod macos {
 
     fn restore_terminal() {
         let _ = terminal::disable_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen, Show);
+        let _ = execute!(
+            io::stdout(),
+            Print(DISABLE_MOUSE_TRACKING),
+            LeaveAlternateScreen,
+            Show
+        );
     }
 
     struct TerminalGuard;
@@ -90,6 +105,12 @@ mod macos {
             terminal_probe::graphics_cell_size()?
                 .map(|(width, height)| KittyGraphics::new(width, height)),
         );
+        execute!(terminal.backend_mut(), Print(ENABLE_MOUSE_TRACKING))?;
+        // Ghostty (including cmux) and Kitty report SGR 66 for right and 67 for left,
+        // the reverse of crossterm's decoded event names.
+        let right_scroll_is_66 = env::var_os("TERM_PROGRAM").is_some_and(|name| name == "ghostty")
+            || env::var_os("TERM")
+                .is_some_and(|name| name == "xterm-ghostty" || name == "xterm-kitty");
 
         let (actions, worker_actions) = mpsc::channel();
         let (worker_updates, updates) = mpsc::channel();
@@ -101,6 +122,7 @@ mod macos {
         let mut redraw = true;
         let mut graphs_dirty = true;
         let mut graphs_visible = false;
+        let mut process_area = Rect::default();
         loop {
             loop {
                 match updates.try_recv() {
@@ -129,20 +151,28 @@ mod macos {
             if redraw {
                 let size = terminal.size()?;
                 let area = Rect::new(0, 0, size.width, size.height);
-                app.set_page_rows(ui::page_rows(area));
-                app.set_horizontal_limit(ui::max_horizontal_offset(area, &app));
+                process_area = ui::process_area(area);
+                app.set_page_rows(usize::from(process_area.height.saturating_sub(1)));
+                app.set_horizontal_limit(ui::max_horizontal_offset(process_area, &app));
+                let show_graphs = app.detail.is_none() && app.overlay.is_none();
                 if graphs_visible
-                    && app.overlay.is_some()
+                    && !show_graphs
                     && let Some(graphics) = &mut graphics.0
                 {
                     graphics.clear(terminal.backend_mut())?;
                     graphs_visible = false;
                 }
                 let mut plots = [Rect::default(); 2];
+                let mut detail_bounds = (0, 0);
                 terminal.draw(|frame| {
-                    plots = ui::render(frame, &app, graphics.0.is_some());
+                    if let Some(detail) = &app.detail {
+                        detail_bounds = ui::render_detail(frame, &app, detail);
+                    } else {
+                        plots = ui::render(frame, &app, graphics.0.is_some());
+                    }
                 })?;
-                if app.overlay.is_none()
+                app.set_detail_scroll_bounds(detail_bounds.0, detail_bounds.1);
+                if show_graphs
                     && (graphs_dirty || !graphs_visible)
                     && let Some(graphics) = &mut graphics.0
                 {
@@ -166,6 +196,21 @@ mod macos {
                         }
                         redraw = true;
                     }
+                    Event::Mouse(mouse)
+                        if app.detail.is_some()
+                            || process_area.contains(Position::new(mouse.column, mouse.row)) =>
+                    {
+                        let kind = match mouse.kind {
+                            MouseEventKind::ScrollLeft if right_scroll_is_66 => {
+                                MouseEventKind::ScrollRight
+                            }
+                            MouseEventKind::ScrollRight if right_scroll_is_66 => {
+                                MouseEventKind::ScrollLeft
+                            }
+                            kind => kind,
+                        };
+                        redraw = app.scroll(kind);
+                    }
                     Event::Resize(_, _) => {
                         if let Some(graphics) = &mut graphics.0
                             && let Some((width, height)) = terminal_probe::tty_cell_size()
@@ -181,19 +226,19 @@ mod macos {
         }
     }
 
-    fn copy_to_clipboard(command: &str) -> io::Result<()> {
+    fn copy_to_clipboard(text: &str) -> io::Result<()> {
         let mut child = Command::new("/usr/bin/pbcopy")
             .env("LC_ALL", "en_US.UTF-8")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()?;
-        // Send the full captured command as text. Dropping the pipe signals EOF.
+        // Dropping the pipe tells pbcopy it has received the entire text.
         let written = child
             .stdin
             .take()
             .ok_or_else(|| io::Error::other("pbcopy stdin unavailable"))
-            .and_then(|mut stdin| stdin.write_all(command.as_bytes()));
+            .and_then(|mut stdin| stdin.write_all(text.as_bytes()));
         let status = child.wait()?;
         if !status.success() {
             return Err(io::Error::other(format!("pbcopy exited with {status}")));
@@ -223,8 +268,8 @@ mod macos {
                     deadline = Instant::now();
                 }
                 Ok(Action::Signal { id, signal }) => {
-                    let name = signal_name(signal);
-                    let message = match send_signal(id, signal) {
+                    let name = signal.name();
+                    let message = match send_signal(id, signal as i32) {
                         Ok(()) => format!("Sent {name} to PID {}", id.pid),
                         Err(error) => format!("{name} · PID {} · {error}", id.pid),
                     };
@@ -238,9 +283,9 @@ mod macos {
                         break;
                     }
                 }
-                Ok(Action::CopyCommand { pid, command }) => {
-                    let message = match copy_to_clipboard(&command) {
-                        Ok(()) => format!("Copied command for PID {pid}"),
+                Ok(Action::Copy { pid, text, notice }) => {
+                    let message = match copy_to_clipboard(&text) {
+                        Ok(()) => notice,
                         Err(error) => format!("Copy failed for PID {pid} · {error}"),
                     };
                     if updates

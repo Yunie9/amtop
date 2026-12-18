@@ -71,7 +71,7 @@ jobs:
           if ! existing_assets="$(gh release view "$TAG" --json assets --jq '.assets[].name')"; then
             shasum -a 256 "${packages[@]}" > SHA256SUMS
             gh release create "$TAG" "${packages[@]}" SHA256SUMS --verify-tag \
-              --title "amtop $TAG" --generate-notes
+              --title "amtop $TAG" --notes-from-tag
             exit 0
           fi
 

@@ -8,11 +8,12 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Style, Stylize},
     text::{Line, Span},
-    widgets::{Block, Clear, Paragraph, Wrap},
+    widgets::{Block, Clear, Padding, Paragraph, Wrap},
 };
 
 use crate::{
-    app::{App, Overlay, Sort, signal_name},
+    app::{App, Overlay, ProcessDetail, Sort},
+    collect::ProcessStatus,
     history::{History, SECONDS},
 };
 
@@ -34,7 +35,7 @@ pub const DOT_COLORS: [Color; 10] = [
 const BANDED_PLOT_ROWS: u16 = DOT_COLORS.len() as u16 / 2;
 const MAX_GRAPH_ROWS: u16 = BANDED_PLOT_ROWS + 2;
 const COMMAND_LABEL: &str = "COMMAND";
-const MAX_PROCESS_ROW_WIDTH: usize = 256;
+const MAX_PROCESS_ROW_WIDTH: usize = 1024;
 
 fn sections(area: Rect) -> [Rect; 5] {
     // The side-by-side charts share at most a quarter of the terminal rows.
@@ -53,12 +54,11 @@ fn sections(area: Rect) -> [Rect; 5] {
     [summary, cpu, mem, processes, footer]
 }
 
-pub fn page_rows(area: Rect) -> usize {
-    usize::from(sections(area)[3].height.saturating_sub(1))
+pub fn process_area(area: Rect) -> Rect {
+    sections(area)[3]
 }
 
-pub fn max_horizontal_offset(area: Rect, app: &App) -> usize {
-    let processes = sections(area)[3];
+pub fn max_horizontal_offset(processes: Rect, app: &App) -> usize {
     if app.visible.is_empty() || processes.is_empty() {
         return 0;
     }
@@ -79,9 +79,163 @@ pub fn render(frame: &mut Frame, app: &App, pixel_charts: bool) -> [Rect; 2] {
     render_processes(frame, processes, app);
     render_footer(frame, footer, app);
     if let Some(overlay) = &app.overlay {
-        render_overlay(frame, area, overlay);
+        render_overlay(frame, area, overlay, false);
     }
     plots
+}
+
+pub fn render_detail(frame: &mut Frame, app: &App, detail: &ProcessDetail) -> (usize, usize) {
+    let area = frame.area();
+    let process = &detail.process;
+    let notice = app.notice();
+    let status = if detail.available {
+        let label = process.status.label();
+        let value = match process.status {
+            ProcessStatus::Stopped => label.yellow().bold(),
+            _ => label.gray(),
+        };
+        Line::from(vec!["State ".gray(), value])
+    } else {
+        Line::from("Process unavailable · last sample".yellow())
+    };
+    let notice_rows = u16::from(notice.is_some() && area.height >= 4);
+    let signals = [
+        ("p", "SIGSTOP"),
+        ("R", "SIGCONT"),
+        ("x", "SIGTERM"),
+        ("K", "SIGKILL"),
+    ];
+    // Each action takes nine columns, and the separator takes three.
+    let signals_per_row = match area.width {
+        45.. => 4,
+        21.. => 2,
+        _ => 1,
+    };
+    let signal_rows = signals.len().div_ceil(signals_per_row) as u16;
+    let show_signals = area.width >= 9 && area.height >= signal_rows + notice_rows + 3;
+    let [panel, status_area, notice_area, signal_area, footer] = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length(1),
+        Constraint::Length(notice_rows),
+        Constraint::Length(if show_signals { signal_rows } else { 0 }),
+        Constraint::Length(u16::from(area.height >= 2)),
+    ])
+    .areas(area);
+    let mut title = Line::from(format!("Process details · PID {}", process.id.pid).bold());
+    if title.width() > usize::from(panel.width.saturating_sub(2)) {
+        title = Line::from(format!("PID {}", process.id.pid).bold());
+    }
+    if app.paused {
+        title.push_span(" · PAUSED".yellow());
+    }
+    let block = if panel.width >= 8 && panel.height >= 3 {
+        Block::bordered()
+            .title(title)
+            .border_style(Style::new().dark_gray())
+            .padding(Padding::horizontal(1))
+    } else {
+        Block::default()
+    };
+    let body = block.inner(panel);
+    frame.render_widget(block, panel);
+
+    let pid = format!("PID {}   PPID {}", process.id.pid, process.parent_pid);
+    let user = format!("User {}", process.user);
+    let mem = process
+        .mem
+        .map_or_else(|| "-".to_owned(), |bytes| format_bytes(bytes, 2));
+    let metrics = format!(
+        "CPU {:.1}%   Physical MEM {mem}   Threads {}",
+        process.cpu, process.threads
+    );
+    let width = usize::from(body.width);
+    let command = process.display_command();
+    let mut lines: Vec<_> = wrap_cells(&process.name, width)
+        .into_iter()
+        .map(|name| Line::from(name.bold().cyan()))
+        .collect();
+    for field in [&pid, &user, &metrics] {
+        lines.extend(wrap_cells(field, width).into_iter().map(Line::raw));
+    }
+    lines.push(Line::default());
+    lines.push(Line::from("Command".bold()));
+    let command_lines = wrap_cells(&command, width);
+    let page_rows = usize::from(body.height).max(1);
+    let max_scroll = if body.is_empty() {
+        0
+    } else {
+        (lines.len() + command_lines.len()).saturating_sub(page_rows)
+    };
+    let visible = lines
+        .into_iter()
+        .chain(command_lines.into_iter().map(Line::raw))
+        .skip(detail.scroll.min(max_scroll))
+        .take(page_rows)
+        .collect::<Vec<_>>();
+    frame.render_widget(Paragraph::new(visible), body);
+
+    frame.render_widget(Paragraph::new(status), status_area);
+    if let Some(message) = notice {
+        frame.render_widget(Paragraph::new(message.yellow()), notice_area);
+    }
+    if show_signals {
+        let signal_lines = signals
+            .chunks(signals_per_row)
+            .map(|keys| shortcut_line(Line::default(), keys, usize::from(signal_area.width)))
+            .collect::<Vec<_>>();
+        frame.render_widget(Paragraph::new(signal_lines), signal_area);
+    }
+    let keys = [
+        ("Esc", "Back"),
+        ("?", "Help"),
+        ("↑/↓", "Scroll"),
+        ("c", "PID"),
+        ("C", "Cmd"),
+        ("PgUp/PgDn", "Page"),
+    ];
+    frame.render_widget(
+        Paragraph::new(shortcut_line(
+            Line::default(),
+            &keys,
+            usize::from(footer.width),
+        )),
+        footer,
+    );
+    if let Some(overlay) = &app.overlay {
+        render_overlay(frame, area, overlay, true);
+    }
+    (max_scroll, page_rows)
+}
+
+// Wrap sanitized, single-line process fields in terminal cells without splitting graphemes.
+fn wrap_cells(text: &str, width: usize) -> Vec<&str> {
+    if width == 0 {
+        return Vec::new();
+    }
+    if text.is_ascii() {
+        return (0..text.len())
+            .step_by(width)
+            .map(|start| &text[start..(start + width).min(text.len())])
+            .collect();
+    }
+
+    let span = Span::raw(text);
+    let mut lines = Vec::new();
+    let (mut start, mut end, mut columns) = (0, 0, 0);
+    for grapheme in span.styled_graphemes(Style::new()) {
+        let cells = usize::from(grapheme.symbol.cell_width());
+        if start < end && columns + cells > width {
+            lines.push(&text[start..end]);
+            start = end;
+            columns = 0;
+        }
+        end += grapheme.symbol.len();
+        columns += cells;
+    }
+    if start < end {
+        lines.push(&text[start..end]);
+    }
+    lines
 }
 
 fn render_summary(frame: &mut Frame, app: &App, area: Rect, show_history_progress: bool) {
@@ -350,19 +504,21 @@ fn render_compact_dots(buffer: &mut Buffer, plot: Rect, history: &History) {
     }
 }
 
-fn process_widths(viewport_width: u16, command_width: usize) -> [usize; 7] {
+fn process_widths(viewport_width: u16, command_width: usize) -> [usize; 8] {
     let compact = viewport_width < 76;
     let mut widths = [
         if compact { 6 } else { 7 },
         if compact { 10 } else { 18 },
         6,
         9,
+        8,
         4,
         if compact { 6 } else { 11 },
         0,
     ];
-    let command_start = widths.iter().sum::<usize>() + widths.len() - 1;
-    widths[6] = command_width
+    let command_index = widths.len() - 1;
+    let command_start = widths[..command_index].iter().sum::<usize>() + command_index;
+    widths[command_index] = command_width
         .max(COMMAND_LABEL.len())
         .min(MAX_PROCESS_ROW_WIDTH - command_start);
     widths
@@ -419,6 +575,7 @@ fn render_processes(frame: &mut Frame, area: Rect, app: &App) {
             &label("NAME", Sort::Name),
             &label("CPU%", Sort::Cpu),
             &label("MEM", Sort::Memory),
+            "STATE",
             "THR",
             "USER",
             COMMAND_LABEL,
@@ -453,6 +610,7 @@ fn render_processes(frame: &mut Frame, area: Rect, app: &App) {
                 &process.name,
                 &format!("{:.1}", process.cpu),
                 memory.as_deref().unwrap_or("-"),
+                process.status.label(),
                 &process.threads.to_string(),
                 &process.user,
                 &process.display_command(),
@@ -473,9 +631,9 @@ fn render_processes(frame: &mut Frame, area: Rect, app: &App) {
 fn render_process_row(
     buffer: &mut Buffer,
     row: Rect,
-    widths: [usize; 7],
+    widths: [usize; 8],
     offset: usize,
-    fields: [&str; 7],
+    fields: [&str; 8],
     style: Style,
 ) {
     buffer.set_style(row, style);
@@ -502,7 +660,7 @@ fn render_process_row(
 }
 
 fn truncate_command(text: &str, width: usize) -> Cow<'_, str> {
-    const SUFFIX: &str = "..";
+    const SUFFIX: &str = "...";
     let prefix_width = width - SUFFIX.len();
     if text.len() <= width {
         return Cow::Borrowed(text);
@@ -561,13 +719,14 @@ fn footer_line(app: &App, width: usize) -> Line<'_> {
     let divider = Span::styled(" │ ", Style::new().dark_gray());
     let divider_width = divider.width();
     let key_style = Style::new().fg(Color::LightYellow).bold();
-    let action_style = Style::new().fg(Color::Gray);
     let pause_action = if app.paused { "Resume" } else { "Pause" };
     let shortcuts = [
         ("?", "Help"),
         ("/", "Search"),
+        ("Enter", "Details"),
         ("←/→", "Scroll"),
-        ("c/C", "Copy"),
+        ("c", "PID"),
+        ("C", "Cmd"),
         ("s", "Sort"),
         ("Space", pause_action),
         ("q", "Quit"),
@@ -589,7 +748,13 @@ fn footer_line(app: &App, width: usize) -> Line<'_> {
                 app.query,
                 app.visible.len()
             ))),
-            &[("←/→", "Scroll"), ("c/C", "Copy"), ("Esc", "Clear")],
+            &[
+                ("Enter", "Details"),
+                ("←/→", "Scroll"),
+                ("c", "PID"),
+                ("C", "Cmd"),
+                ("Esc", "Clear"),
+            ],
         )
     } else {
         (None, &shortcuts)
@@ -607,6 +772,14 @@ fn footer_line(app: &App, width: usize) -> Line<'_> {
         }
         line.push_span(status);
     }
+    shortcut_line(line, keys, width)
+}
+
+fn shortcut_line<'a>(mut line: Line<'a>, keys: &[(&'a str, &'a str)], width: usize) -> Line<'a> {
+    let divider = Span::styled(" │ ", Style::new().dark_gray());
+    let divider_width = divider.width();
+    let key_style = Style::new().fg(Color::LightYellow).bold();
+    let action_style = Style::new().fg(Color::Gray);
     let mut used = line.width();
     for &(key, action) in keys {
         let separator_width = if used == 0 { 0 } else { divider_width };
@@ -625,20 +798,39 @@ fn footer_line(app: &App, width: usize) -> Line<'_> {
     line
 }
 
-fn render_overlay(frame: &mut Frame, area: Rect, overlay: &Overlay) {
+fn render_overlay(frame: &mut Frame, area: Rect, overlay: &Overlay, detail_open: bool) {
     let (title, lines) = match overlay {
+        Overlay::Help if detail_open => (
+            "Process details keys",
+            vec![
+                Line::from("↑ ↓ / j k       Scroll"),
+                Line::from("PgUp / PgDn     Scroll by one page"),
+                Line::from("c               Copy PID"),
+                Line::from("C               Copy full command"),
+                Line::from("p               Pause process (SIGSTOP)"),
+                Line::from("R               Resume process (SIGCONT)"),
+                Line::from("x               Terminate (SIGTERM)"),
+                Line::from("K               Force kill (SIGKILL)"),
+                Line::from("Space           Pause / resume sampling"),
+                Line::from("? / Esc         Close help"),
+                Line::from("Esc             Back to process list"),
+                Line::from("q / Ctrl-C      Quit"),
+            ],
+        ),
         Overlay::Help => (
             "Keys",
             vec![
                 Line::from("↑ ↓ / j k       Move"),
-                Line::from("← / →           Scroll columns"),
+                Line::from("← / → / swipe   Scroll columns"),
                 Line::from("g / G           First / last"),
                 Line::from("PgUp / PgDn     Page"),
                 Line::from("s / r           Cycle sort / reverse"),
                 Line::from("/               Search by name or PID"),
                 Line::from("Enter / Esc     Apply / clear search"),
-                Line::from("c / C           Copy full command"),
-                Line::from("Enter / x       Terminate (SIGTERM)"),
+                Line::from("Enter           Open process details"),
+                Line::from("c               Copy PID"),
+                Line::from("C               Copy full command"),
+                Line::from("x               Terminate (SIGTERM)"),
                 Line::from("K               Force kill (SIGKILL)"),
                 Line::from("Space           Pause / resume"),
                 Line::from("? / Esc         Close help"),
@@ -649,12 +841,7 @@ fn render_overlay(frame: &mut Frame, area: Rect, overlay: &Overlay) {
         Overlay::Confirm { id, name, signal } => (
             "Confirm signal",
             vec![
-                Line::from(format!(
-                    "{} → {} (PID {})",
-                    signal_name(*signal),
-                    name,
-                    id.pid
-                )),
+                Line::from(format!("{} → PID {} · {}", signal.name(), id.pid, name)),
                 Line::from("y send  ·  n / Esc cancel").yellow(),
             ],
         ),
@@ -668,11 +855,15 @@ fn render_overlay(frame: &mut Frame, area: Rect, overlay: &Overlay) {
         height,
     );
     frame.render_widget(Clear, popup);
+    let mut paragraph = Paragraph::new(lines);
+    if matches!(overlay, Overlay::Help) {
+        paragraph = paragraph.wrap(Wrap { trim: true });
+    }
     frame.render_widget(
-        Paragraph::new(lines).wrap(Wrap { trim: true }).block(
+        paragraph.block(
             Block::bordered()
                 .title(title.bold())
-                .padding(ratatui::widgets::Padding::horizontal(1)),
+                .padding(Padding::horizontal(1)),
         ),
         popup,
     );

@@ -57,16 +57,60 @@ impl Identity {
             started: (info.pbi_start_tvsec, info.pbi_start_tvusec),
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn test(pid: i32, started: u64) -> Self {
+        Self {
+            pid,
+            started: (started, 0),
+        }
+    }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ProcessStatus {
+    Starting,
+    Runnable,
+    Sleeping,
+    Stopped,
+    Unknown,
+}
+
+impl ProcessStatus {
+    fn from_sample(bsd_status: u32, runnable_threads: i32) -> Self {
+        match bsd_status {
+            libc::SIDL => Self::Starting,
+            // Darwin can report SRUN for processes whose threads are all waiting.
+            libc::SRUN if runnable_threads == 0 => Self::Sleeping,
+            libc::SRUN => Self::Runnable,
+            libc::SSLEEP => Self::Sleeping,
+            libc::SSTOP => Self::Stopped,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Starting => "STARTING",
+            Self::Runnable => "RUNNABLE",
+            Self::Sleeping => "SLEEPING",
+            Self::Stopped => "STOPPED",
+            Self::Unknown => "UNKNOWN",
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct Process {
     pub id: Identity,
+    pub parent_pid: u32,
     pub name: String,
     pub cpu: f64,
     pub mem: Option<u64>,
     pub threads: i32,
     pub user: String,
     pub command: Option<String>,
+    pub status: ProcessStatus,
 }
 
 impl Process {
@@ -551,7 +595,8 @@ impl Collector {
         let name = process_name(pid, &bsd);
         let mem = footprint(pid);
         let command = command(pid, &bsd, &mut self.args);
-        if Identity::from_bsd(&bsd_info(pid)?) != id {
+        let latest = bsd_info(pid)?;
+        if Identity::from_bsd(&latest) != id {
             return None;
         }
         let user = self
@@ -562,12 +607,14 @@ impl Collector {
         times.insert(id, (now, runtime));
         Some(Process {
             id,
+            parent_pid: bsd.pbi_ppid,
             name,
             cpu,
             mem,
             threads: task.pti_threadnum,
             user,
             command,
+            status: ProcessStatus::from_sample(latest.pbi_status, task.pti_numrunning),
         })
     }
 }

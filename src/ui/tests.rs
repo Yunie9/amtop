@@ -1,7 +1,8 @@
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{Terminal, backend::TestBackend, style::Modifier};
 
 use super::*;
-use crate::collect::Snapshot;
+use crate::collect::{Identity, Process, Snapshot};
 
 #[test]
 fn footer_separates_shortcuts_and_keeps_each_group_intact() {
@@ -17,7 +18,7 @@ fn footer_separates_shortcuts_and_keeps_each_group_intact() {
     let text: String = (0..80).map(|x| buffer[(x, y)].symbol()).collect();
     assert_eq!(
         text.trim_end(),
-        "? Help │ / Search │ ←/→ Scroll │ c/C Copy │ s Sort │ Space Pause │ q Quit"
+        "? Help │ / Search │ Enter Details │ ←/→ Scroll │ c PID │ C Cmd │ s Sort"
     );
     assert_eq!(buffer[(0, y)].fg, Color::LightYellow);
     assert!(buffer[(0, y)].modifier.contains(Modifier::BOLD));
@@ -25,6 +26,73 @@ fn footer_separates_shortcuts_and_keeps_each_group_intact() {
     assert_eq!(buffer[(7, y)].fg, Color::DarkGray);
     assert_eq!(footer_line(&app, 16).to_string(), "? Help");
     assert_eq!(footer_line(&app, 17).to_string(), "? Help │ / Search");
+}
+
+#[test]
+fn detail_scroll_keeps_process_identity_visible_to_the_end_of_a_long_command() {
+    let mut app = App::default();
+    let command = format!("{}FINAL_TAIL", "界".repeat(18 * 80));
+    app.update(Snapshot {
+        cpu: None,
+        logical_cpus: 1,
+        mem: None,
+        swap: None,
+        load: None,
+        processes: Some(vec![Process {
+            id: Identity::test(4321, 1),
+            parent_pid: 100,
+            name: "worker".to_owned(),
+            status: ProcessStatus::Stopped,
+            cpu: 2.5,
+            mem: Some(42 << 20),
+            threads: 3,
+            user: "apple".to_owned(),
+            command: Some(command),
+        }]),
+    });
+    let (actions, _receiver) = std::sync::mpsc::channel();
+    app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &actions);
+    let mut terminal = Terminal::new(TestBackend::new(40, 10)).unwrap();
+    let draw = |terminal: &mut Terminal<TestBackend>, app: &App| {
+        let mut bounds = (0, 0);
+        terminal
+            .draw(|frame| {
+                bounds = render_detail(frame, app, app.detail.as_ref().unwrap());
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let screen = (0..10)
+            .map(|y| (0..40).map(|x| buffer[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        (bounds, screen)
+    };
+    let ((limit, page_rows), top) = draw(&mut terminal, &app);
+    assert!(limit > page_rows);
+    assert!(top.contains("PID 4321   PPID 100"));
+    assert!(top.contains("Physical MEM 42.0MB"));
+    assert!(top.contains("State STOPPED"));
+    assert!(!top.contains("FINAL_TAIL"));
+
+    let detail = app.detail.as_mut().unwrap();
+    detail.process.status = ProcessStatus::Sleeping;
+    detail.scroll = usize::MAX;
+    app.paused = true;
+    let (_, sleeping) = draw(&mut terminal, &app);
+    assert!(sleeping.contains("PID 4321 · PAUSED"));
+    assert!(sleeping.contains("State SLEEPING"));
+    assert!(sleeping.contains("FINAL_TAIL"));
+
+    app.detail.as_mut().unwrap().available = false;
+    app.show_notice("Sent SIGTERM to PID 4321".to_owned(), None);
+    let (_, bottom) = draw(&mut terminal, &app);
+    assert!(bottom.contains("Process details · PID 4321"));
+    assert!(bottom.contains("FINAL_TAIL"));
+    assert!(bottom.contains("Process unavailable · last sample"));
+    assert!(bottom.contains("Sent SIGTERM to PID 4321"));
+    assert!(bottom.contains("p SIGSTOP │ R SIGCONT"));
+    assert!(bottom.contains("x SIGTERM │ K SIGKILL"));
+    assert!(bottom.contains("Esc Back │ ? Help"));
 }
 
 #[test]
@@ -200,62 +268,77 @@ fn process_columns_scroll_together_and_stop_at_the_truncated_command() {
     let viewport = Rect::new(0, 0, 45, 2);
     let command = format!("{}尾🙂", "x".repeat(70_000));
     let mut app = App::default();
-    app.command_width = display_width(&command);
-    app.visible.push(0);
+    app.update(Snapshot {
+        cpu: None,
+        logical_cpus: 1,
+        mem: None,
+        swap: None,
+        load: None,
+        processes: Some(vec![Process {
+            id: Identity::test(4242, 1),
+            parent_pid: 1,
+            name: "amtop".to_owned(),
+            status: ProcessStatus::Sleeping,
+            cpu: 10.0,
+            mem: Some(27 << 20),
+            threads: 5,
+            user: "user".to_owned(),
+            command: Some(command),
+        }]),
+    });
     let widths = process_widths(viewport.width, app.command_width);
-    assert_eq!(widths.iter().sum::<usize>() + widths.len() - 1, 256);
-    let draw = |offset| {
-        let mut buffer = Buffer::empty(viewport);
-        render_process_row(
-            &mut buffer,
-            Rect::new(0, 0, viewport.width, 1),
-            widths,
-            offset,
-            ["PID", "NAME", "CPU%", "MEM", "THR", "USER", COMMAND_LABEL],
-            Style::new().bg(Color::DarkGray),
-        );
-        render_process_row(
-            &mut buffer,
-            Rect::new(0, 1, viewport.width, 1),
-            widths,
-            offset,
-            ["4242", "amtop", "10", "27MB", "5", "user", &command],
-            Style::new().bg(Color::Cyan),
-        );
-        buffer
+    assert_eq!(widths.iter().sum::<usize>() + widths.len() - 1, 1024);
+    let mut terminal = Terminal::new(TestBackend::new(viewport.width, viewport.height)).unwrap();
+    let mut draw = |app: &mut App, offset| {
+        app.horizontal_offset = offset;
+        terminal
+            .draw(|frame| render_processes(frame, viewport, app))
+            .unwrap();
+        terminal.backend().buffer().clone()
     };
 
-    let left = draw(0);
-    assert_eq!(left[(0, 0)].symbol(), "P");
-    assert_eq!(left[(0, 1)].symbol(), "4");
+    let left = draw(&mut app, 0);
+    let row = |y| {
+        (0..viewport.width)
+            .map(|x| left[(x, y)].symbol())
+            .collect::<String>()
+    };
+    assert_eq!(
+        row(0).split_whitespace().take(5).collect::<Vec<_>>(),
+        ["PID", "NAME", "CPU%↓", "MEM", "STATE"]
+    );
+    assert_eq!(row(1).split_whitespace().nth(4), Some("SLEEPING"));
 
-    let command_start = widths[..6].iter().sum::<usize>() + 6;
-    let middle = draw(command_start - 4);
+    let command_index = widths.len() - 1;
+    let command_start = widths[..command_index].iter().sum::<usize>() + command_index;
+    let middle = draw(&mut app, command_start - 4);
     assert_eq!(middle[(4, 0)].symbol(), "C");
     assert_eq!(middle[(4, 1)].symbol(), "x");
 
-    let last_offset = max_horizontal_offset(Rect::new(0, 0, viewport.width, 24), &app);
-    assert_eq!(last_offset, 256 - usize::from(viewport.width));
-    let right = draw(last_offset);
+    let last_offset = max_horizontal_offset(viewport, &app);
+    assert_eq!(last_offset, 1024 - usize::from(viewport.width));
+    let right = draw(&mut app, last_offset);
     let edge = viewport.right();
-    assert_eq!(right[(edge - 3, 1)].symbol(), "x");
+    assert_eq!(right[(edge - 4, 1)].symbol(), "x");
+    assert_eq!(right[(edge - 3, 1)].symbol(), ".");
     assert_eq!(right[(edge - 2, 1)].symbol(), ".");
     assert_eq!(right[(edge - 1, 1)].symbol(), ".");
     assert_eq!(right[(0, 0)].bg, Color::DarkGray);
-    assert_eq!(right[(0, 1)].bg, Color::Cyan);
-    assert_eq!(max_horizontal_offset(Rect::new(0, 0, 300, 24), &app), 0);
+    assert_ne!(left[(0, 1)].bg, Color::Reset);
+    assert_eq!(right[(0, 1)].bg, left[(0, 1)].bg);
+    assert_eq!(max_horizontal_offset(Rect::new(0, 0, 1024, 2), &app), 0);
 }
 
 #[test]
 fn command_truncation_preserves_exact_fits_and_wide_graphemes() {
     for (text, expected) in [
-        ("abcde", "abcde"),
-        ("abcdef", "abc.."),
-        ("a尾🙂", "a尾🙂"),
-        ("a尾🙂z", "a尾.."),
-        ("ab尾🙂", "ab.."),
+        ("abcdef", "abcdef"),
+        ("abcdefg", "abc..."),
+        ("a尾🙂z", "a尾🙂z"),
+        ("a尾🙂zz", "a尾..."),
+        ("ab尾🙂z", "ab..."),
     ] {
-        assert_eq!(truncate_command(text, 5), expected);
+        assert_eq!(truncate_command(text, 6), expected);
     }
 }
 

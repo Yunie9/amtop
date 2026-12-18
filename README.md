@@ -14,7 +14,7 @@
 ## At a glance
 
 - **System overview.** See 1-, 5-, and 15-minute load averages, CPU usage, memory usage, and swap. The charts span about 60 seconds. Wider terminals also show the logical core count and load trend.
-- **Process table.** Sort and filter processes, scroll across long commands, copy the full command, or confirm a termination signal.
+- **Process table and details.** Sort and filter processes, see their latest state, and scroll across long commands. Open a process’s details to read the full command, copy its PID or command, or confirm a signal.
 - **Native macOS support.** Runs on Apple Silicon and Intel Macs. Charts use pixels in terminals that support the Kitty graphics protocol and Braille in other terminals.
 
 ## Install
@@ -32,7 +32,7 @@ The [installer](install.sh) uses tools built into macOS to select the binary for
 With stable Rust and the Xcode Command Line Tools installed, build and install from the release tag.
 
 ```sh
-cargo install --locked --git https://github.com/Yunie9/amtop.git --tag v0.1.0
+cargo install --locked --git https://github.com/Yunie9/amtop.git --tag v0.2.0
 ```
 
 Run `amtop` if Cargo’s bin directory is on your `PATH`, or run `~/.cargo/bin/amtop` with the default Cargo setup.
@@ -65,19 +65,26 @@ The Intel binary is at `target/x86_64-apple-darwin/release/amtop`.
 | Key | Action |
 | --- | --- |
 | ↑ / ↓ or `k` / `j` | Move through processes |
-| ← / → | Scroll the process table horizontally |
+| ← / → or horizontal trackpad swipe | Scroll the process table horizontally |
 | `g` / `G` | Jump to the first / last row |
 | Page Up / Page Down | Move by one page |
 | `s` / `r` | Cycle CPU%, MEM, PID, and NAME sorting / reverse order |
-| `/` / Enter | Filter by process name or PID / finish editing the filter |
-| `c` / `C` | Copy the selected process’s full command to the clipboard |
-| Enter or `x` / `K` | Request SIGTERM / SIGKILL outside search editing |
+| `/` | Filter by process name or PID |
+| Enter | Apply the filter while editing, or open the selected process’s details |
+| `c` | Copy the selected process’s PID to the clipboard |
+| `C` | Copy the selected process’s full command to the clipboard |
+| `p` / `R` | Suspend with SIGSTOP / resume with SIGCONT from process details |
+| `x` / `K` | Request SIGTERM / SIGKILL from the table or process details |
 | `y` / `n` | Confirm / cancel a pending signal |
 | Space | Pause / resume sampling |
-| `?` / Esc | Toggle help / close a dialog or clear the filter |
+| `?` / Esc | Toggle help / close a dialog, return to the table, or clear the filter |
 | `q` / Ctrl-C | Quit |
 
-Each process row displays up to 256 terminal cells. A long command ends in `..` in the table, and `c` copies the full captured command. The copy notification clears after about three seconds. amtop verifies the PID and start time before sending a signal and protects itself, PID 1, and system-flagged processes.
+Swipe horizontally with two fingers while the pointer is over the process table. The terminal must forward horizontal scroll events. In Ghostty and cmux, hold Shift while dragging to select terminal text while mouse reporting is active.
+
+The process table’s **STATE** column and the detail page’s **State** row show the latest sampled process state, such as **RUNNABLE**, **SLEEPING**, or **STOPPED**. Process details also show the PID, parent PID, user, CPU usage, physical memory, thread count, and full captured command. If the process becomes unavailable, the page keeps the last sample. Scroll longer commands with ↑ / ↓ or Page Up / Page Down. Esc returns to the table with the current filter in place.
+
+Each process row displays up to 1,024 terminal cells. A truncated command ends in `...` in the table. Press `C` to copy the full captured command. The copy notification clears after about three seconds. amtop verifies the PID and start time before sending a signal and protects itself, PID 1, and system-flagged processes.
 
 ## Metrics and permissions
 

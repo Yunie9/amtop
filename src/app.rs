@@ -3,7 +3,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEventKind};
 use ratatui::widgets::TableState;
 
 use crate::{
@@ -13,6 +13,7 @@ use crate::{
 };
 
 pub const COPY_NOTICE_DURATION: Duration = Duration::from_secs(3);
+const COLUMN_SCROLL_STEP: isize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Sort {
@@ -37,10 +38,40 @@ impl Sort {
     }
 }
 
+#[derive(Clone, Copy)]
+#[repr(i32)]
+pub enum Signal {
+    Stop = libc::SIGSTOP,
+    Continue = libc::SIGCONT,
+    Terminate = libc::SIGTERM,
+    Kill = libc::SIGKILL,
+}
+
+impl Signal {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Stop => "SIGSTOP",
+            Self::Continue => "SIGCONT",
+            Self::Terminate => "SIGTERM",
+            Self::Kill => "SIGKILL",
+        }
+    }
+}
+
 pub enum Action {
-    Sampling { paused: bool, generation: u64 },
-    Signal { id: Identity, signal: i32 },
-    CopyCommand { pid: i32, command: String },
+    Sampling {
+        paused: bool,
+        generation: u64,
+    },
+    Signal {
+        id: Identity,
+        signal: Signal,
+    },
+    Copy {
+        pid: i32,
+        text: String,
+        notice: String,
+    },
 }
 
 pub enum Overlay {
@@ -48,8 +79,23 @@ pub enum Overlay {
     Confirm {
         id: Identity,
         name: String,
-        signal: i32,
+        signal: Signal,
     },
+}
+
+pub struct ProcessDetail {
+    pub process: Process,
+    pub available: bool,
+    pub scroll: usize,
+    max_scroll: usize,
+    page_rows: usize,
+}
+
+impl ProcessDetail {
+    fn scroll_by(&mut self, rows: isize) -> bool {
+        let position = self.scroll.saturating_add_signed(rows).min(self.max_scroll);
+        std::mem::replace(&mut self.scroll, position) != position
+    }
 }
 
 struct Notice {
@@ -74,6 +120,7 @@ pub struct App {
     pub generation: u64,
     pub query: String,
     pub searching: bool,
+    pub detail: Option<ProcessDetail>,
     pub overlay: Option<Overlay>,
     notice: Option<Notice>,
 }
@@ -97,6 +144,7 @@ impl Default for App {
             generation: 0,
             query: String::new(),
             searching: false,
+            detail: None,
             overlay: None,
             notice: None,
         }
@@ -114,6 +162,13 @@ impl App {
     fn selected(&self) -> Option<&Process> {
         let row = self.table.selected()?;
         self.processes().get(*self.visible.get(row)?)
+    }
+
+    fn action_target(&self) -> Option<&Process> {
+        match &self.detail {
+            Some(detail) => Some(&detail.process),
+            None => self.selected(),
+        }
     }
 
     pub fn notice(&self) -> Option<&str> {
@@ -142,6 +197,17 @@ impl App {
 
     pub fn update(&mut self, sample: Snapshot) {
         let selected = self.selected().map(|process| process.id);
+        if let Some(detail) = &mut self.detail {
+            // Match the start time as well as the PID so reuse cannot change the target.
+            let process = sample
+                .processes
+                .as_ref()
+                .and_then(|processes| processes.iter().find(|p| p.id == detail.process.id));
+            detail.available = process.is_some();
+            if let Some(process) = process {
+                detail.process.clone_from(process);
+            }
+        }
         if let Some(cpu) = sample.cpu {
             self.cpu_history.push(cpu);
         }
@@ -241,8 +307,56 @@ impl App {
         );
     }
 
-    fn confirm_signal(&mut self, signal: i32) {
-        let Some(process) = self.selected() else {
+    pub fn scroll(&mut self, kind: MouseEventKind) -> bool {
+        if self.searching || self.overlay.is_some() {
+            return false;
+        }
+        if let Some(detail) = &mut self.detail {
+            return match kind {
+                MouseEventKind::ScrollUp => detail.scroll_by(-1),
+                MouseEventKind::ScrollDown => detail.scroll_by(1),
+                _ => false,
+            };
+        }
+        let before = (self.horizontal_offset, self.table.selected());
+        // A swipe moves the table content in the direction of the gesture.
+        match kind {
+            MouseEventKind::ScrollLeft => self.scroll_columns(COLUMN_SCROLL_STEP),
+            MouseEventKind::ScrollRight => self.scroll_columns(-COLUMN_SCROLL_STEP),
+            MouseEventKind::ScrollUp => self.move_rows(-1),
+            MouseEventKind::ScrollDown => self.move_rows(1),
+            _ => return false,
+        }
+        before != (self.horizontal_offset, self.table.selected())
+    }
+
+    fn open_detail(&mut self) {
+        if let Some(process) = self.selected().cloned() {
+            self.detail = Some(ProcessDetail {
+                process,
+                available: true,
+                scroll: 0,
+                max_scroll: 0,
+                page_rows: 1,
+            });
+            self.notice = None;
+        }
+    }
+
+    pub fn set_detail_scroll_bounds(&mut self, max_scroll: usize, page_rows: usize) {
+        if let Some(detail) = &mut self.detail {
+            detail.max_scroll = max_scroll;
+            detail.scroll = detail.scroll.min(max_scroll);
+            detail.page_rows = page_rows.max(1);
+        }
+    }
+
+    fn confirm_signal(&mut self, signal: Signal) {
+        if self.detail.as_ref().is_some_and(|detail| !detail.available) {
+            self.show_notice("This process is no longer available".to_owned(), None);
+            return;
+        }
+        let Some(process) = self.action_target() else {
             return;
         };
         if process.id.pid <= 1 || process.id.pid == std::process::id() as i32 {
@@ -256,22 +370,23 @@ impl App {
         });
     }
 
-    fn copy_command(&mut self, actions: &Sender<Action>) {
-        let Some(process) = self.selected() else {
+    fn copy_process(&mut self, copy_pid: bool, actions: &Sender<Action>) {
+        let Some(process) = self.action_target() else {
             return;
         };
         let pid = process.id.pid;
-        if let Some(command) = &process.command {
-            let _ = actions.send(Action::CopyCommand {
-                pid,
-                command: command.clone(),
-            });
+        let (text, notice) = if copy_pid {
+            (pid.to_string(), format!("Copied PID {pid}"))
+        } else if let Some(command) = &process.command {
+            (command.clone(), format!("Copied command for PID {pid}"))
         } else {
             self.show_notice(
                 format!("Full command unavailable for PID {pid}"),
                 Some(COPY_NOTICE_DURATION),
             );
-        }
+            return;
+        };
+        let _ = actions.send(Action::Copy { pid, text, notice });
     }
 
     pub fn key(&mut self, key: KeyEvent, actions: &Sender<Action>) -> bool {
@@ -286,7 +401,7 @@ impl App {
                 (Overlay::Confirm { .. }, KeyCode::Char('n')) => None,
                 (Overlay::Confirm { id, signal, .. }, KeyCode::Char('y')) => {
                     self.show_notice(
-                        format!("Sending {} to PID {}…", signal_name(signal), id.pid),
+                        format!("Sending {} to PID {}…", signal.name(), id.pid),
                         None,
                     );
                     let _ = actions.send(Action::Signal { id, signal });
@@ -321,17 +436,66 @@ impl App {
             return true;
         }
 
-        let page = self.page_rows as isize;
         match key.code {
             KeyCode::Char('q') => return false,
+            KeyCode::Char('p') if self.detail.is_some() => self.confirm_signal(Signal::Stop),
+            KeyCode::Char('R') if self.detail.is_some() => self.confirm_signal(Signal::Continue),
+            KeyCode::Char('x') => self.confirm_signal(Signal::Terminate),
+            KeyCode::Char('K') => self.confirm_signal(Signal::Kill),
+            KeyCode::Char(ch @ ('c' | 'C')) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.copy_process(ch == 'c', actions);
+            }
+            KeyCode::Char('?') => self.overlay = Some(Overlay::Help),
+            KeyCode::Char(' ') => {
+                self.paused = !self.paused;
+                self.generation += 1;
+                let _ = actions.send(Action::Sampling {
+                    paused: self.paused,
+                    generation: self.generation,
+                });
+            }
+            code => {
+                if let Some(detail) = &mut self.detail {
+                    let page = detail.page_rows as isize;
+                    match code {
+                        KeyCode::Esc => {
+                            self.detail = None;
+                            self.notice = None;
+                        }
+                        KeyCode::Char('j') | KeyCode::Down => {
+                            detail.scroll_by(1);
+                        }
+                        KeyCode::Char('k') | KeyCode::Up => {
+                            detail.scroll_by(-1);
+                        }
+                        KeyCode::PageDown => {
+                            detail.scroll_by(page);
+                        }
+                        KeyCode::PageUp => {
+                            detail.scroll_by(-page);
+                        }
+                        _ => {}
+                    }
+                } else {
+                    self.table_key(code);
+                }
+            }
+        }
+        true
+    }
+
+    fn table_key(&mut self, code: KeyCode) {
+        let page = self.page_rows as isize;
+        match code {
+            KeyCode::Enter => self.open_detail(),
             KeyCode::Esc if !self.query.is_empty() => {
                 self.query.clear();
                 self.refresh_filter();
             }
             KeyCode::Char('j') | KeyCode::Down => self.move_rows(1),
             KeyCode::Char('k') | KeyCode::Up => self.move_rows(-1),
-            KeyCode::Left => self.scroll_columns(-8),
-            KeyCode::Right => self.scroll_columns(8),
+            KeyCode::Left => self.scroll_columns(-COLUMN_SCROLL_STEP),
+            KeyCode::Right => self.scroll_columns(COLUMN_SCROLL_STEP),
             KeyCode::Char('g') => self.select(0),
             KeyCode::Char('G') => self.select(usize::MAX),
             KeyCode::PageDown => self.move_rows(page),
@@ -349,37 +513,116 @@ impl App {
                 self.notice = None;
                 self.searching = true;
             }
-            KeyCode::Enter | KeyCode::Char('x') => self.confirm_signal(libc::SIGTERM),
-            KeyCode::Char('K') => self.confirm_signal(libc::SIGKILL),
-            KeyCode::Char('c' | 'C') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.copy_command(actions);
-            }
-            KeyCode::Char('?') => self.overlay = Some(Overlay::Help),
-            KeyCode::Char(' ') => {
-                self.paused = !self.paused;
-                self.generation += 1;
-                let _ = actions.send(Action::Sampling {
-                    paused: self.paused,
-                    generation: self.generation,
-                });
-            }
             _ => {}
         }
-        true
-    }
-}
-
-pub fn signal_name(signal: i32) -> &'static str {
-    if signal == libc::SIGKILL {
-        "SIGKILL"
-    } else {
-        "SIGTERM"
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::collect::ProcessStatus;
+    use std::sync::mpsc;
+
+    #[test]
+    fn copy_keys_send_pid_or_full_command() {
+        let mut app = App::default();
+        let (actions, pending) = mpsc::channel();
+        let command = format!("/bin/echo {}", "长".repeat(600));
+        app.update(Snapshot {
+            cpu: None,
+            logical_cpus: 1,
+            mem: None,
+            swap: None,
+            load: None,
+            processes: Some(vec![Process {
+                id: Identity::test(4242, 1),
+                parent_pid: 1,
+                name: "worker".to_owned(),
+                cpu: 3.5,
+                mem: Some((1 << 30) + (1 << 28)),
+                threads: 7,
+                user: "apple".to_owned(),
+                command: Some(command.clone()),
+                status: ProcessStatus::Sleeping,
+            }]),
+        });
+        app.set_horizontal_limit(200);
+        app.scroll_columns(200);
+
+        app.key(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
+            &actions,
+        );
+        assert!(matches!(
+            pending.try_recv(),
+            Ok(Action::Copy { pid: 4242, text, notice })
+                if text == "4242" && notice == "Copied PID 4242"
+        ));
+
+        app.key(
+            KeyEvent::new(KeyCode::Char('C'), KeyModifiers::SHIFT),
+            &actions,
+        );
+        assert!(matches!(
+            pending.try_recv(),
+            Ok(Action::Copy { pid: 4242, text, notice })
+                if text == command && notice == "Copied command for PID 4242"
+        ));
+    }
+
+    #[test]
+    fn detail_signals_stay_with_the_original_process_identity() {
+        let mut app = App::default();
+        let (actions, pending) = mpsc::channel();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let id = Identity::test(i32::MAX, 1);
+        let process = Process {
+            id,
+            parent_pid: 1,
+            name: "original".to_owned(),
+            cpu: 1.0,
+            mem: None,
+            threads: 1,
+            user: "test".to_owned(),
+            command: None,
+            status: ProcessStatus::Runnable,
+        };
+        let sample = |processes| Snapshot {
+            cpu: None,
+            logical_cpus: 1,
+            mem: None,
+            swap: None,
+            load: None,
+            processes: Some(processes),
+        };
+        app.update(sample(vec![process.clone()]));
+
+        app.key(key(KeyCode::Enter), &actions);
+        assert_eq!(app.detail.as_ref().unwrap().process.id, id);
+        assert!(app.overlay.is_none());
+        app.key(key(KeyCode::Char('x')), &actions);
+        assert!(matches!(app.overlay, Some(Overlay::Confirm { .. })));
+        assert!(pending.try_recv().is_err());
+        app.key(key(KeyCode::Char('y')), &actions);
+        assert!(matches!(
+            pending.try_recv(),
+            Ok(Action::Signal { id: target, signal: Signal::Terminate }) if target == id
+        ));
+
+        let replacement = Process {
+            id: Identity::test(id.pid, 2),
+            name: "replacement".to_owned(),
+            ..process
+        };
+        app.update(sample(vec![replacement]));
+        let detail = app.detail.as_ref().unwrap();
+        assert_eq!(detail.process.id, id);
+        assert!(!detail.available);
+        app.key(key(KeyCode::Char('K')), &actions);
+        assert!(app.overlay.is_none());
+        assert!(pending.try_recv().is_err());
+    }
 
     #[test]
     fn copy_notice_expires_at_its_deadline() {
