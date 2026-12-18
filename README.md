@@ -19,9 +19,26 @@
 
 ## Install
 
-### Build from source
+### Prebuilt binary
 
-Use a current stable Rust toolchain and the Xcode Command Line Tools. Run `xcode-select --install` if you need the command-line tools. Versioned source archives are available on [GitHub Releases](https://github.com/Yunie9/amtop/releases).
+```sh
+curl -fsSL https://raw.githubusercontent.com/Yunie9/amtop/main/install.sh | sh
+```
+
+The [installer](install.sh) uses tools built into macOS to select the binary for your Mac, verify its SHA-256 checksum, and install it in `~/.local/bin`. Run `amtop` if that directory is on your `PATH`, or run `~/.local/bin/amtop` directly. To upgrade, run the same install command again. The archives are also available on [GitHub Releases](https://github.com/Yunie9/amtop/releases/latest).
+
+### Cargo
+
+With stable Rust and the Xcode Command Line Tools installed, build and install from the release tag.
+
+```sh
+cargo install --locked --git https://github.com/Yunie9/amtop.git --tag v0.1.0
+```
+
+Run `amtop` if Cargo’s bin directory is on your `PATH`, or run `~/.cargo/bin/amtop` with the default Cargo setup.
+
+<details>
+<summary>Build from a local checkout</summary>
 
 ```sh
 git clone https://github.com/Yunie9/amtop.git
@@ -32,8 +49,7 @@ cargo build --locked --release
 
 Run `./target/release/amtop --help` for command-line usage.
 
-<details>
-<summary>Build for Intel on Apple Silicon</summary>
+Apple Silicon Macs can also cross-compile the Intel build.
 
 ```sh
 rustup target add x86_64-apple-darwin

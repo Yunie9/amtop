@@ -19,9 +19,26 @@
 
 ## 安装
 
-### 从源码构建
+### 安装预编译版
 
-需要当前稳定版 Rust 和 Xcode 命令行工具。缺少命令行工具时可运行 `xcode-select --install`。各版本的源码归档见 [GitHub Releases](https://github.com/Yunie9/amtop/releases)。
+```sh
+curl -fsSL https://raw.githubusercontent.com/Yunie9/amtop/main/install.sh | sh
+```
+
+[安装脚本](install.sh)使用 macOS 自带工具，自动选择适合本机架构的版本，校验 SHA-256，再安装到 `~/.local/bin`。该目录已在 `PATH` 中时可直接运行 `amtop`，也可用 `~/.local/bin/amtop` 启动。升级时重新执行同一条命令即可。[GitHub Releases](https://github.com/Yunie9/amtop/releases/latest) 也提供压缩包下载。
+
+### 使用 Cargo 安装
+
+装好稳定版 Rust 和 Xcode 命令行工具后，可从发布标签编译安装。
+
+```sh
+cargo install --locked --git https://github.com/Yunie9/amtop.git --tag v0.1.0
+```
+
+如果 Cargo 的 bin 目录已加入 `PATH`，可直接运行 `amtop`。使用默认 Cargo 配置时，也可运行 `~/.cargo/bin/amtop`。
+
+<details>
+<summary>从本地源码构建</summary>
 
 ```sh
 git clone https://github.com/Yunie9/amtop.git
@@ -32,8 +49,7 @@ cargo build --locked --release
 
 运行 `./target/release/amtop --help` 可查看命令行用法。
 
-<details>
-<summary>在 Apple Silicon 上构建 Intel 版本</summary>
+Apple Silicon Mac 也可以交叉构建 Intel 版本。
 
 ```sh
 rustup target add x86_64-apple-darwin
