@@ -70,7 +70,10 @@ jobs:
           packages=("amtop-$TAG-macos-aarch64.tar.gz" "amtop-$TAG-macos-x86_64.tar.gz")
           if ! existing_assets="$(gh release view "$TAG" --json assets --jq '.assets[].name')"; then
             shasum -a 256 "${packages[@]}" > SHA256SUMS
-            gh release create "$TAG" "${packages[@]}" SHA256SUMS --verify-tag \
+            asset_dir="$PWD"
+            cd "$GITHUB_WORKSPACE"
+            gh release create "$TAG" "$asset_dir/${packages[0]}" "$asset_dir/${packages[1]}" \
+              "$asset_dir/SHA256SUMS" --verify-tag \
               --title "amtop $TAG" --notes-from-tag
             exit 0
           fi
