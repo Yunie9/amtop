@@ -1,0 +1,88 @@
+<h1 align="center">amtop</h1>
+
+<p align="center">在终端里查看 macOS 的系统活动与进程。</p>
+
+<p align="center">
+  <a href="README.md">English</a> · <strong>简体中文</strong><br>
+  <a href="#安装">安装</a> · <a href="#快捷键">快捷键</a> · <a href="#指标与权限">指标</a>
+</p>
+
+![amtop 终端界面，上方并排显示 CPU 和内存点图，下方显示进程表](docs/amtop-preview.png)
+
+<p align="center"><sub>终端预览，使用示例数据</sub></p>
+
+## 功能概览
+
+- **系统概览。** 查看 1、5、15 分钟负载，以及 CPU、内存和 Swap 使用情况。趋势图覆盖最近约 60 秒。窗口较宽时还会显示逻辑核心数和负载趋势。
+- **进程表。** 支持排序、过滤和横向滚动。可复制完整启动命令，也可在确认后向进程发送终止信号。
+- **macOS 原生支持。** 适用于 Apple Silicon 和 Intel Mac。支持 Kitty 图形协议的终端显示像素点图，其他终端使用 Braille 点图。
+
+## 安装
+
+### 从源码构建
+
+需要当前稳定版 Rust 和 Xcode 命令行工具。缺少命令行工具时可运行 `xcode-select --install`。各版本的源码归档见 [GitHub Releases](https://github.com/Yunie9/amtop/releases)。
+
+```sh
+git clone https://github.com/Yunie9/amtop.git
+cd amtop
+cargo build --locked --release
+./target/release/amtop
+```
+
+运行 `./target/release/amtop --help` 可查看命令行用法。
+
+<details>
+<summary>在 Apple Silicon 上构建 Intel 版本</summary>
+
+```sh
+rustup target add x86_64-apple-darwin
+cargo build --locked --release --target x86_64-apple-darwin
+```
+
+Intel 版本位于 `target/x86_64-apple-darwin/release/amtop`。
+
+</details>
+
+## 快捷键
+
+| 键位 | 操作 |
+| --- | --- |
+| ↑ / ↓ 或 `k` / `j` | 上下移动选中行 |
+| ← / → | 横向滚动进程表 |
+| `g` / `G` | 跳到首行 / 尾行 |
+| Page Up / Page Down | 向上 / 向下翻页 |
+| `s` / `r` | 循环切换 CPU%、MEM、PID、NAME 排序 / 反转排序方向 |
+| `/` / Enter | 按名称或 PID 过滤 / 结束过滤编辑 |
+| `c` / `C` | 将选中进程的完整命令复制到剪贴板 |
+| Enter 或 `x` / `K` | 在进程表中请求发送 SIGTERM / SIGKILL |
+| `y` / `n` | 确认 / 取消发送信号 |
+| 空格 | 暂停 / 恢复采样 |
+| `?` / Esc | 切换帮助 / 关闭弹层或清除过滤 |
+| `q` / Ctrl-C | 退出 |
+
+进程表每行最多显示 256 个终端字符格，超长命令以 `..` 结尾。按 `c` 可复制采集到的完整命令，复制提示约 3 秒后消失。发送信号前，amtop 会再次核对 PID 和进程启动时间，并保护自身、PID 1 和系统标记进程。
+
+## 指标与权限
+
+- **进程 MEM。** 使用 `task_info(TASK_VM_INFO).phys_footprint`，与「活动监视器」的内存口径对齐，包含计入进程的压缩内存。显示单位按 1024 进位。
+- **系统内存。** 已用量近似为 App 内存（internal − purgeable）、有线内存和压缩器实际占用的物理页之和。总量来自 `hw.memsize`，Swap 用量来自 `vm.swapusage`。
+- **CPU%。** 根据相邻两次采样的计数差计算。进程 CPU% 按逻辑核心数归一化，单线程跑满一核约为 `100 / 逻辑核心数`%，首次采样显示 `0.0`。
+
+日常使用普通用户权限即可。读不到内存时显示 `-`，拿不到命令时显示 `[程序名]`。运行 `sudo ./target/release/amtop` 可以读取更多进程的内存，macOS 仍可能限制对受保护进程的访问。
+
+## 开发
+
+```sh
+cargo fmt --check
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
+```
+
+| 源码 | 职责 |
+| --- | --- |
+| [`main.rs`](src/main.rs) | 终端初始化与恢复、采样线程和事件循环 |
+| [`collect.rs`](src/collect.rs) | 通过 Mach 和 macOS API 采集系统与进程指标 |
+| [`app.rs`](src/app.rs) · [`history.rs`](src/history.rs) | 应用状态、输入和历史采样 |
+| [`ui.rs`](src/ui.rs) · [`ui/tests.rs`](src/ui/tests.rs) | 终端布局、渲染和回归测试 |
+| [`terminal_probe.rs`](src/terminal_probe.rs) · [`kitty_graphics.rs`](src/kitty_graphics.rs) | 终端探测和像素图传输 |
