@@ -14,13 +14,24 @@ Dozens of processes are named `node`. Which one can you stop? Run **`amtop`** to
 
 ## Install
 
-On Apple Silicon and Intel Macs, install or upgrade with one command.
+### Homebrew (recommended)
+
+```sh
+brew install yunie9/tap/amtop
+```
+
+Run `amtop` to start. Upgrade with `brew update && brew upgrade amtop`.
+
+<details>
+<summary>Install or upgrade with the shell script</summary>
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Yunie9/amtop/main/install.sh | sh
 ```
 
 Run `amtop` to start. If your shell can’t find it, run `~/.local/bin/amtop` directly.
+
+</details>
 
 <details>
 <summary>Install from source with Cargo</summary>

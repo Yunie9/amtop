@@ -14,13 +14,24 @@
 
 ## 安装
 
-支持 Apple Silicon 和 Intel Mac。复制这一行即可安装或升级。
+### Homebrew（推荐）
+
+```sh
+brew install yunie9/tap/amtop
+```
+
+运行 `amtop` 启动，使用 `brew update && brew upgrade amtop` 升级。
+
+<details>
+<summary>使用 Shell 脚本安装或升级</summary>
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Yunie9/amtop/main/install.sh | sh
 ```
 
 运行 `amtop` 即可启动。如果找不到命令，直接运行 `~/.local/bin/amtop`。
+
+</details>
 
 <details>
 <summary>使用 Cargo 从源码安装</summary>

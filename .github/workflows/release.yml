@@ -102,3 +102,48 @@ jobs:
           if (("${#missing[@]}" > 0)); then
             gh release upload "$TAG" "${missing[@]}"
           fi
+
+  homebrew:
+    needs: release
+    if: github.repository == 'Yunie9/amtop'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download published assets from the stable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$TAG" --json isDraft,isPrerelease |
+            jq -e '.isDraft == false and .isPrerelease == false'
+          gh release download "$TAG" --dir assets --pattern SHA256SUMS \
+            --pattern "amtop-$TAG-macos-aarch64.tar.gz" \
+            --pattern "amtop-$TAG-macos-x86_64.tar.gz"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Yunie9/homebrew-tap
+          ref: main
+          path: tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+
+      - name: Verify both archives and update the Homebrew formula
+        run: |
+          python3 .github/scripts/update_homebrew.py "$TAG" assets tap/Formula/amtop.rb
+          cd tap
+          if git diff --quiet -- Formula/amtop.rb; then
+            exit 0
+          fi
+          ruby -c Formula/amtop.rb
+          git diff --check
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m "amtop ${TAG#v}" -- Formula/amtop.rb
+          git push origin HEAD:main
