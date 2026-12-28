@@ -1,66 +1,66 @@
-<h1 align="center">amtop</h1>
+<h1 align="center">amtop = top + ps + kill</h1>
 
-<p align="center">A macOS activity monitor for your terminal.</p>
+<p align="center"><strong>Activity Monitor for your terminal.</strong></p>
+<p align="center">A beautiful, easy-to-use macOS process monitor and manager.</p>
+<p align="center">Find it. Inspect it. Control it. All in one command.</p>
 
-<p align="center">
-  <strong>English</strong> · <a href="README_zh.md">简体中文</a><br>
-  <a href="#install">Install</a> · <a href="#keyboard-shortcuts">Shortcuts</a> · <a href="#metrics-and-permissions">Metrics</a>
-</p>
+<p align="center"><strong>English</strong> · <a href="README_zh.md">简体中文</a>　|　<a href="#install">Install</a> · <a href="#keyboard-shortcuts">Shortcuts</a> · <a href="https://github.com/Yunie9/amtop/releases/latest">Download</a></p>
 
-![amtop showing CPU and memory charts beside each other above the process table](docs/amtop-preview.png)
+Dozens of processes are named `node`. Which one can you stop? Run **`amtop`** to see live CPU and memory trends, check the full command behind any process, and act on it without switching windows or retyping a PID.
 
-<p align="center"><sub>Terminal preview with sample data</sub></p>
+![amtop in Ghostty with live CPU and memory charts above processes sorted by memory usage](docs/amtop-preview.png)
 
-## At a glance
-
-- **System overview.** See 1-, 5-, and 15-minute load averages, CPU usage, memory usage, and swap. The charts span about 60 seconds. Wider terminals also show the logical core count and load trend.
-- **Process table and details.** Sort and filter processes, see their latest state, and scroll across long commands. Open a process’s details to read the full command, copy its PID or command, or confirm a signal.
-- **Native macOS support.** Runs on Apple Silicon and Intel Macs. Charts use pixels in terminals that support the Kitty graphics protocol and Braille in other terminals.
+<sub>Captured in Ghostty. Charts use pixels in terminals with Kitty graphics support and Braille dots elsewhere.</sub>
 
 ## Install
 
-### Prebuilt binary
+On Apple Silicon and Intel Macs, install or upgrade with one command.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Yunie9/amtop/main/install.sh | sh
 ```
 
-The [installer](install.sh) uses tools built into macOS to select the binary for your Mac, verify its SHA-256 checksum, and install it in `~/.local/bin`. Run `amtop` if that directory is on your `PATH`, or run `~/.local/bin/amtop` directly. To upgrade, run the same install command again. The archives are also available on [GitHub Releases](https://github.com/Yunie9/amtop/releases/latest).
+Run `amtop` to start. If your shell can’t find it, run `~/.local/bin/amtop` directly.
 
-### Cargo
+<details>
+<summary>Install from source with Cargo</summary>
 
-With stable Rust and the Xcode Command Line Tools installed, build and install from the release tag.
+With stable Rust and the Xcode Command Line Tools installed, run
 
 ```sh
 cargo install --locked --git https://github.com/Yunie9/amtop.git --tag v0.2.0
 ```
 
-Run `amtop` if Cargo’s bin directory is on your `PATH`, or run `~/.cargo/bin/amtop` with the default Cargo setup.
-
-<details>
-<summary>Build from a local checkout</summary>
-
-```sh
-git clone https://github.com/Yunie9/amtop.git
-cd amtop
-cargo build --locked --release
-./target/release/amtop
-```
-
-Run `./target/release/amtop --help` for command-line usage.
-
-Apple Silicon Macs can also cross-compile the Intel build.
-
-```sh
-rustup target add x86_64-apple-darwin
-cargo build --locked --release --target x86_64-apple-darwin
-```
-
-The Intel binary is at `target/x86_64-apple-darwin/release/amtop`.
-
 </details>
 
+## From 47 matches to one process
+
+### 1 · Filter the list
+
+Press `/`, type `node`, and press Enter. The search below returns **47 matches**, including both `node` and `node_repl`. Press `s` to sort by CPU or memory, or search by PID if you already know it.
+
+![Search results for node with 47 matches and PID 99829 selected](docs/amtop-search.png)
+
+### 2 · Press Enter to see the full command
+
+Select **PID 99829** and press **Enter**. The table only has room for the start of the command. At the end, `codegraph.js serve --mcp` identifies the CodeGraph MCP server. Press `c` to copy the PID or `C` to copy the full command.
+
+![Process details showing the parent PID, memory, thread count, state, and CodeGraph command](docs/amtop-details.png)
+
+### 3 · Check the target before you pause it
+
+Press `p` to open the confirmation prompt. Check the name and PID, then press `y` to suspend the process or `n` / Esc to cancel. To resume it later, press `R` in the details view and confirm.
+
+![Confirmation prompt asking whether to send SIGSTOP to node with PID 99829](docs/amtop-signal.png)
+
+Use `x` to request a graceful exit or `K` to force quit an unresponsive process. Every signal requires confirmation. **Space pauses monitoring only** and leaves processes running.
+
 ## Keyboard shortcuts
+
+Press `?` for help. On narrow screens, use ← / → or swipe horizontally with two fingers in terminals that forward scroll events. In Ghostty and cmux, hold Shift while dragging to select text.
+
+<details>
+<summary>All keyboard shortcuts</summary>
 
 | Key | Action |
 | --- | --- |
@@ -80,32 +80,10 @@ The Intel binary is at `target/x86_64-apple-darwin/release/amtop`.
 | `?` / Esc | Toggle help / close a dialog, return to the table, or clear the filter |
 | `q` / Ctrl-C | Quit |
 
-Swipe horizontally with two fingers while the pointer is over the process table. The terminal must forward horizontal scroll events. In Ghostty and cmux, hold Shift while dragging to select terminal text while mouse reporting is active.
+</details>
 
-The process table’s **STATE** column and the detail page’s **State** row show the latest sampled process state, such as **RUNNABLE**, **SLEEPING**, or **STOPPED**. Process details also show the PID, parent PID, user, CPU usage, physical memory, thread count, and full captured command. If the process becomes unavailable, the page keeps the last sample. Scroll longer commands with ↑ / ↓ or Page Up / Page Down. Esc returns to the table with the current filter in place.
+## Reading the numbers
 
-Each process row displays up to 1,024 terminal cells. A truncated command ends in `...` in the table. Press `C` to copy the full captured command. The copy notification clears after about three seconds. amtop verifies the PID and start time before sending a signal and protects itself, PID 1, and system-flagged processes.
-
-## Metrics and permissions
-
-- **Process MEM.** Uses `task_info(TASK_VM_INFO).phys_footprint`, matching Activity Monitor’s memory accounting, including compressed memory charged to the process. Displayed units scale by 1024.
-- **System memory.** Used memory is approximately app memory (internal minus purgeable), wired memory, and physical pages occupied by the compressor. Total memory comes from `hw.memsize`, and swap usage comes from `vm.swapusage`.
-- **CPU%.** Uses differences between consecutive samples. Process CPU is normalized by the number of logical cores, so one saturated thread uses roughly `100 / logical cores` percent. A process starts at `0.0` on its first sample.
-
-Run amtop as your regular user for everyday use. Unavailable memory appears as `-`, and an unavailable command appears as `[process name]`. Running `sudo ./target/release/amtop` can make more process memory values available. macOS may still restrict access to protected processes.
-
-## Development
-
-```sh
-cargo fmt --check
-cargo test --locked
-cargo clippy --locked --all-targets -- -D warnings
-```
-
-| Source | Role |
-| --- | --- |
-| [`main.rs`](src/main.rs) | Terminal lifecycle, sampling worker, and event loop |
-| [`collect.rs`](src/collect.rs) | Process and system metrics via Mach and macOS APIs |
-| [`app.rs`](src/app.rs) · [`history.rs`](src/history.rs) | Application state, input, and sample history |
-| [`ui.rs`](src/ui.rs) · [`ui/tests.rs`](src/ui/tests.rs) | Terminal layout, rendering, and regression tests |
-| [`terminal_probe.rs`](src/terminal_probe.rs) · [`kitty_graphics.rs`](src/kitty_graphics.rs) | Terminal capability detection and pixel graphics |
+- **MEM** follows macOS Activity Monitor’s memory footprint accounting, including compressed memory charged to the process.
+- **CPU%** is a share of the whole Mac. One busy thread on a Mac with ten logical cores uses about 10%.
+- **Permissions** are usually fine with a regular account. Missing memory appears as `-` and unavailable commands as `[process name]`. Running with sudo may reveal more data, though macOS still protects some processes.
