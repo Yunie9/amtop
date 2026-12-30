@@ -8,9 +8,9 @@
 
 Dozens of processes are named `node`. Which one can you stop? Run **`amtop`** to see live CPU and memory trends, check the full command behind any process, and act on it without switching windows or retyping a PID.
 
-![amtop in Ghostty with live CPU and memory charts above processes sorted by memory usage](docs/amtop-preview.png)
+![amtop in Ghostty with live CPU and memory charts above processes sorted by CPU usage](docs/amtop-preview.png)
 
-<sub>Screenshots show v0.2.0 in Ghostty. Charts use pixels in terminals with Kitty graphics support and Braille dots elsewhere.</sub>
+<sub>Screenshots show v0.3.0 in Ghostty. Charts use pixels in terminals with Kitty graphics support and Braille dots elsewhere.</sub>
 
 ## Install
 
@@ -46,29 +46,31 @@ cargo install --locked --git https://github.com/Yunie9/amtop.git --tag v0.3.0
 
 Run `amtop --version` to check which build your shell starts.
 
-## From 47 matches to one process
+## From a busy Mac to the right process
 
-### 1 · Filter the list
+### 1 · Narrow the list
 
-Press `/`, type `node`, and press Enter. The search below returns **47 matches**, including both `node` and `node_repl`. Press `s` to sort by CPU or memory, or search by PID if you already know it.
+Press `/`, type `node`, then press Enter. Here, **38 processes match**. The charts still show the whole Mac. Press `s` to sort the matches by memory or CPU time, or search for a PID directly.
 
-![Search results for node with 47 matches and PID 99829 selected](docs/amtop-search.png)
+![38 matches for node with PID 31560 selected](docs/amtop-search.png)
 
-### 2 · Press Enter to see the full command
+### 2 · Check what started the process
 
-Select **PID 99829** and press **Enter**. The table only has room for the start of the command. At the end, `codegraph.js serve --mcp` identifies the CodeGraph MCP server. Press `c` to copy the PID or `C` to copy the full command.
+Select a row and press **Enter**. This example shows another match, `node_repl` (PID 32831). Its parent is `codex`. The full command shows which executable it launched.
 
-amtop keeps up to 60 seconds of history per process from launch. Open details to see earlier spikes. The memory chart scales to the recent range.
+The charts show up to **60 seconds of CPU and memory history**, including samples collected before you opened details. Press `c` to copy the PID or `C` to copy the full command.
 
-![Process details showing the parent PID, memory, thread count, state, and CodeGraph command](docs/amtop-details.png)
+![Details for node_repl with CPU and physical memory history, parent process and full command](docs/amtop-details.png)
 
-### 3 · Check the target before you pause it
+### 3 · Confirm before acting
 
-Press `p` to open the confirmation prompt. Check the name and PID, then press `y` to suspend the process or `n` / Esc to cancel. To resume it later, press `R` in the details view and confirm.
+Press `x` to request a normal exit. If the process is unresponsive, `K` opens the force quit prompt shown below. Check the name, PID and signal. Press `y` to confirm or `n` / Esc to cancel. Force quitting can lose unsaved work.
 
-![Confirmation prompt asking whether to send SIGSTOP to node with PID 99829](docs/amtop-signal.png)
+![Force quit confirmation for node_repl, PID 32831, with SIGKILL](docs/amtop-signal.png)
 
-Use `x` to request a graceful exit or `K` to force quit an unresponsive process. Every signal requires confirmation. **Space pauses monitoring only** and leaves processes running.
+In details, `p` pauses the process and `R` resumes it. **Space pauses monitoring only.**
+
+> Before sharing screenshots or copied commands, check for usernames, private paths and credentials in arguments.
 
 ## Keyboard shortcuts
 
