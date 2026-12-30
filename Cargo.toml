@@ -2,6 +2,8 @@
 name = "amtop"
 version = "0.3.0"
 edition = "2024"
+license = "MIT"
+repository = "https://github.com/Yunie9/amtop"
 description = "amtop = top + ps + kill. A beautiful macOS terminal activity monitor and process manager. Monitor CPU and memory, inspect and control processes in one TUI."
 
 [dependencies]

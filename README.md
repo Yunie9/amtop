@@ -1,26 +1,25 @@
 <h1 align="center">amtop = top + ps + kill</h1>
 
-<p align="center"><strong>Activity Monitor for your terminal.</strong></p>
-<p align="center">A beautiful, easy-to-use macOS process monitor and manager.</p>
-<p align="center">Find it. Inspect it. Control it. All in one command.</p>
+<p align="center"><strong>Activity Monitor for your Mac, right in the terminal.</strong></p>
 
-<p align="center"><strong>English</strong> · <a href="README_zh.md">简体中文</a>　|　<a href="#install">Install</a> · <a href="#keyboard-shortcuts">Shortcuts</a> · <a href="https://github.com/Yunie9/amtop/releases/latest">Download</a></p>
+<p align="center"><strong>English</strong> · <a href="README_zh.md">简体中文</a>　|　<a href="#keyboard-shortcuts">Shortcuts</a> · <a href="https://github.com/Yunie9/amtop/releases/latest">Download</a></p>
 
-Dozens of processes are named `node`. Which one can you stop? Run **`amtop`** to see live CPU and memory trends, check the full command behind any process, and act on it without switching windows or retyping a PID.
+**38 matches for `node`. Which one is your dev server?** Check the parent process, full command and last minute of CPU and memory activity. Pause or stop the right process without copying a PID between commands.
+
+**Homebrew · macOS · Apple Silicon & Intel** · [MIT](LICENSE)
+
+```sh
+brew install yunie9/tap/amtop
+amtop
+```
 
 ![amtop in Ghostty with live CPU and memory charts above processes sorted by CPU usage](docs/amtop-preview.png)
 
 <sub>Screenshots show v0.3.0 in Ghostty. Charts use pixels in terminals with Kitty graphics support and Braille dots elsewhere.</sub>
 
-## Install
+## Install and upgrade
 
-### Homebrew (recommended)
-
-```sh
-brew install yunie9/tap/amtop
-```
-
-Run `amtop` to start. Upgrade with `brew update && brew upgrade amtop`.
+Already installed with Homebrew? Run `brew update && brew upgrade amtop`.
 
 <details>
 <summary>Install or upgrade with the shell script</summary>
@@ -108,3 +107,7 @@ Press `?` for help. On narrow screens, use ← / → or swipe horizontally with 
 - **Processes** counts successfully sampled processes before filtering. Runnable means a thread is ready to run, Sleeping means waiting, and Stopped means suspended.
 
 A regular account works for everyday use. Missing memory appears as `-` and unavailable commands as `[process name]`. Running with sudo may reveal more data, though macOS still protects some processes.
+
+## Feedback
+
+[Report a bug or suggest an improvement](https://github.com/Yunie9/amtop/issues/new). For display issues, include your terminal, window size, macOS version and `amtop --version`. Remove private details before sharing.

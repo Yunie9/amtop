@@ -1,26 +1,25 @@
 <h1 align="center">amtop = top + ps + kill</h1>
 
 <p align="center"><strong>终端里的 macOS 活动监视器。</strong></p>
-<p align="center">简洁美观、开箱即用的 macOS 终端进程监视与管理工具。</p>
-<p align="center">发现进程，查看详情，采取行动。一条命令，全程搞定。</p>
 
-<p align="center"><a href="README.md">English</a> · <strong>简体中文</strong>　｜　<a href="#安装">安装</a> · <a href="#快捷键">快捷键</a> · <a href="https://github.com/Yunie9/amtop/releases/latest">下载</a></p>
+<p align="center"><a href="README.md">English</a> · <strong>简体中文</strong>　｜　<a href="#快捷键">快捷键</a> · <a href="https://github.com/Yunie9/amtop/releases/latest">下载</a></p>
 
-几十个进程都叫 `node`，怎么知道哪个可以停？运行 **`amtop`**，从实时图表看到进程列表，再查完整启动命令、暂停或结束进程，全程不用切换窗口，也不用手抄 PID。
+**搜到 38 个匹配 `node` 的进程，哪个才是你的开发服务器？** 在 amtop 里查看父进程、完整启动命令和最近一分钟的 CPU 与内存变化。确认目标后，直接暂停或结束进程，全程不用手抄 PID。
+
+**Homebrew · macOS · 支持 Apple Silicon 和 Intel** · [MIT 许可](LICENSE)
+
+```sh
+brew install yunie9/tap/amtop
+amtop
+```
 
 ![Ghostty 中的 amtop，实时 CPU 和内存趋势图下方是按 CPU 占用排序的进程列表](docs/amtop-preview.png)
 
 <sub>截图为 Ghostty 中的 v0.3.0。支持 Kitty 图形协议的终端显示像素点图，其他终端自动使用盲文点阵。</sub>
 
-## 安装
+## 安装与升级
 
-### Homebrew（推荐）
-
-```sh
-brew install yunie9/tap/amtop
-```
-
-运行 `amtop` 启动，使用 `brew update && brew upgrade amtop` 升级。
+如果已通过 Homebrew 安装，运行 `brew update && brew upgrade amtop` 即可升级。
 
 <details>
 <summary>使用 Shell 脚本安装或升级</summary>
@@ -108,3 +107,7 @@ cargo install --locked --git https://github.com/Yunie9/amtop.git --tag v0.3.0
 - **Processes** 统计本轮成功读取的进程。搜索只过滤列表。Runnable 表示有线程可运行，Sleeping 表示正在等待，Stopped 表示已暂停。
 
 日常使用普通账户即可。读不到的内存显示为 `-`，读不到的命令显示为 `[进程名]`。使用 sudo 可能看到更多数据，部分系统进程仍受保护。
+
+## 反馈
+
+欢迎[报告问题或提出建议](https://github.com/Yunie9/amtop/issues/new)。遇到显示问题时，请附上终端名称、窗口行列数、macOS 版本和 `amtop --version` 的输出。分享前请隐去私人信息。
