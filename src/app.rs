@@ -12,13 +12,16 @@ use crate::{
     ui::display_width,
 };
 
-pub const COPY_NOTICE_DURATION: Duration = Duration::from_secs(3);
+const NOTICE_DURATION: Duration = Duration::from_secs(3);
 const COLUMN_SCROLL_STEP: isize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Sort {
     Cpu,
     Memory,
+    Time,
+    Threads,
+    State,
     Pid,
     Name,
 }
@@ -27,14 +30,17 @@ impl Sort {
     fn next(self) -> Self {
         match self {
             Self::Cpu => Self::Memory,
-            Self::Memory => Self::Pid,
+            Self::Memory => Self::State,
+            Self::State => Self::Threads,
+            Self::Threads => Self::Time,
+            Self::Time => Self::Pid,
             Self::Pid => Self::Name,
             Self::Name => Self::Cpu,
         }
     }
 
     const fn defaults_to_descending(self) -> bool {
-        matches!(self, Self::Cpu | Self::Memory)
+        matches!(self, Self::Cpu | Self::Memory | Self::Time | Self::Threads)
     }
 }
 
@@ -48,6 +54,15 @@ pub enum Signal {
 }
 
 impl Signal {
+    pub const fn action(self) -> &'static str {
+        match self {
+            Self::Stop => "Pause",
+            Self::Continue => "Resume",
+            Self::Terminate => "End",
+            Self::Kill => "Force quit",
+        }
+    }
+
     pub const fn name(self) -> &'static str {
         match self {
             Self::Stop => "SIGSTOP",
@@ -100,10 +115,11 @@ impl ProcessDetail {
 
 struct Notice {
     message: String,
-    expires_at: Option<Instant>,
+    expires_at: Instant,
 }
 
 pub struct App {
+    traces: std::collections::HashMap<Identity, crate::history::Trace>,
     pub snapshot: Option<Snapshot>,
     pub cpu_history: History,
     pub mem_history: History,
@@ -129,6 +145,7 @@ impl Default for App {
     fn default() -> Self {
         Self {
             snapshot: None,
+            traces: Default::default(),
             cpu_history: History::default(),
             mem_history: History::default(),
             load_history: History::default(),
@@ -175,10 +192,10 @@ impl App {
         self.notice.as_ref().map(|notice| notice.message.as_str())
     }
 
-    pub fn show_notice(&mut self, message: String, duration: Option<Duration>) {
+    pub fn show_notice(&mut self, message: String) {
         self.notice = Some(Notice {
             message,
-            expires_at: duration.map(|duration| Instant::now() + duration),
+            expires_at: Instant::now() + NOTICE_DURATION,
         });
     }
 
@@ -186,8 +203,7 @@ impl App {
         if self
             .notice
             .as_ref()
-            .and_then(|notice| notice.expires_at)
-            .is_some_and(|expires_at| now >= expires_at)
+            .is_some_and(|notice| now >= notice.expires_at)
         {
             self.notice = None;
             return true;
@@ -195,7 +211,31 @@ impl App {
         false
     }
 
-    pub fn update(&mut self, sample: Snapshot) {
+    pub fn detail_plots(&self) -> crate::history::Plots {
+        self.detail
+            .as_ref()
+            .and_then(|d| self.traces.get(&d.process.id))
+            .map(|t| t.plots())
+            .unwrap_or_default()
+    }
+    pub fn update(&mut self, mut sample: Snapshot) {
+        if let Some(processes) = &mut sample.processes {
+            let now = sample.system.at.unwrap_or_else(Instant::now);
+            let pinned = self.detail.as_ref().map(|d| d.process.id);
+            let mut live = std::collections::HashSet::with_capacity(processes.len());
+            for p in processes {
+                live.insert(p.id);
+                p.metrics.hot = self.traces.entry(p.id).or_default().record(
+                    now,
+                    p.metrics.valid.then_some(p.cpu),
+                    p.mem,
+                    p.metrics.cores,
+                );
+            }
+            self.traces
+                .retain(|id, _| Some(*id) == pinned || live.contains(id));
+        }
+
         let selected = self.selected().map(|process| process.id);
         if let Some(detail) = &mut self.detail {
             // Match the start time as well as the PID so reuse cannot change the target.
@@ -208,16 +248,23 @@ impl App {
                 detail.process.clone_from(process);
             }
         }
-        if let Some(cpu) = sample.cpu {
-            self.cpu_history.push(cpu);
-        }
-        if let Some((used, total)) = sample.mem {
-            self.mem_history
-                .push((100.0 * used as f64 / total as f64).min(100.0));
-        }
-        if let Some(load) = sample.load {
-            self.load_history.push(load[0]);
-        }
+        let steps = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.system.at)
+            .zip(sample.system.at)
+            .map_or(1, |(before, now)| {
+                now.duration_since(before).as_secs_f64().round() as usize
+            });
+        self.cpu_history.record(steps, sample.cpu);
+        self.mem_history.record(
+            steps,
+            sample
+                .mem
+                .filter(|&(_, total)| total > 0)
+                .map(|(used, total)| (100. * used as f64 / total as f64).min(100.)),
+        );
+        self.load_history.record(steps, sample.load.map(|v| v[0]));
         self.snapshot = Some(sample);
         self.rebuild(selected);
     }
@@ -246,6 +293,14 @@ impl App {
                     (Some(_), None) => return std::cmp::Ordering::Less,
                     (None, None) => std::cmp::Ordering::Equal,
                 },
+                Sort::Time => match (a.metrics.time(), b.metrics.time()) {
+                    (Some(x), Some(y)) => x.total_cmp(&y),
+                    (None, Some(_)) => return std::cmp::Ordering::Greater,
+                    (Some(_), None) => return std::cmp::Ordering::Less,
+                    _ => std::cmp::Ordering::Equal,
+                },
+                Sort::Threads => a.threads.cmp(&b.threads),
+                Sort::State => a.status.label().cmp(b.status.label()),
                 Sort::Pid => a.id.pid.cmp(&b.id.pid),
                 Sort::Name => a.name.cmp(&b.name),
             };
@@ -254,7 +309,9 @@ impl App {
             } else {
                 order
             };
-            order.then_with(|| a.id.pid.cmp(&b.id.pid))
+            order
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.id.pid.cmp(&b.id.pid))
         });
 
         let row = selected
@@ -282,7 +339,10 @@ impl App {
         self.page_rows = rows.max(1);
         if let Some(row) = self.table.selected() {
             let offset = self.table.offset();
-            *self.table.offset_mut() = offset.clamp((row + 1).saturating_sub(self.page_rows), row);
+            *self.table.offset_mut() = offset.clamp(
+                (row + 1).saturating_sub(self.page_rows),
+                row.min(self.visible.len().saturating_sub(self.page_rows)),
+            );
         }
     }
 
@@ -353,14 +413,14 @@ impl App {
 
     fn confirm_signal(&mut self, signal: Signal) {
         if self.detail.as_ref().is_some_and(|detail| !detail.available) {
-            self.show_notice("This process is no longer available".to_owned(), None);
+            self.show_notice("This process is no longer available".to_owned());
             return;
         }
         let Some(process) = self.action_target() else {
             return;
         };
         if process.id.pid <= 1 || process.id.pid == std::process::id() as i32 {
-            self.show_notice("This process is protected".to_owned(), None);
+            self.show_notice("This process is protected".to_owned());
             return;
         }
         self.overlay = Some(Overlay::Confirm {
@@ -380,10 +440,7 @@ impl App {
         } else if let Some(command) = &process.command {
             (command.clone(), format!("Copied command for PID {pid}"))
         } else {
-            self.show_notice(
-                format!("Full command unavailable for PID {pid}"),
-                Some(COPY_NOTICE_DURATION),
-            );
+            self.show_notice(format!("Full command unavailable for PID {pid}"));
             return;
         };
         let _ = actions.send(Action::Copy { pid, text, notice });
@@ -400,10 +457,7 @@ impl App {
                 (Overlay::Help, KeyCode::Char('?')) => None,
                 (Overlay::Confirm { .. }, KeyCode::Char('n')) => None,
                 (Overlay::Confirm { id, signal, .. }, KeyCode::Char('y')) => {
-                    self.show_notice(
-                        format!("Sending {} to PID {}…", signal.name(), id.pid),
-                        None,
-                    );
+                    self.show_notice(format!("Sending {} to PID {}…", signal.name(), id.pid));
                     let _ = actions.send(Action::Signal { id, signal });
                     None
                 }
@@ -525,17 +579,83 @@ mod tests {
     use std::sync::mpsc;
 
     #[test]
+    fn sort_cycles_left_to_right_from_cpu() {
+        let mut app = App::default();
+        for next in [
+            Sort::Memory,
+            Sort::State,
+            Sort::Threads,
+            Sort::Time,
+            Sort::Pid,
+            Sort::Name,
+            Sort::Cpu,
+        ] {
+            app.table_key(KeyCode::Char('s'));
+            assert!(app.sort == next);
+        }
+    }
+
+    #[test]
+    fn thread_and_state_ties_keep_name_then_pid_order() {
+        let mut app = App::default();
+        let process = |pid, name: &str, threads, status| Process {
+            metrics: Default::default(),
+            id: Identity::test(pid, 1),
+            parent_pid: 1,
+            name: name.into(),
+            cpu: 0.,
+            mem: None,
+            threads,
+            user: String::new(),
+            command: None,
+            status,
+        };
+        app.update(Snapshot {
+            system: Default::default(),
+            cpu: None,
+            logical_cpus: 1,
+            mem: None,
+            swap: None,
+            load: None,
+            processes: Some(vec![
+                process(2, "zeta", 8, ProcessStatus::Runnable),
+                process(5, "alpha", 8, ProcessStatus::Runnable),
+                process(4, "alpha", 8, ProcessStatus::Runnable),
+                process(3, "beta", 1, ProcessStatus::Sleeping),
+            ]),
+        });
+        let ids = |app: &App| {
+            app.visible
+                .iter()
+                .map(|&i| app.processes()[i].id.pid)
+                .collect::<Vec<_>>()
+        };
+        for _ in 0..2 {
+            app.table_key(KeyCode::Char('s'));
+        }
+        for sort in [Sort::State, Sort::Threads] {
+            assert!(app.sort == sort);
+            assert_eq!(ids(&app), [4, 5, 2, 3]);
+            app.table_key(KeyCode::Char('r'));
+            assert_eq!(ids(&app), [3, 4, 5, 2]);
+            app.table_key(KeyCode::Char('s'));
+        }
+    }
+
+    #[test]
     fn copy_keys_send_pid_or_full_command() {
         let mut app = App::default();
         let (actions, pending) = mpsc::channel();
         let command = format!("/bin/echo {}", "长".repeat(600));
         app.update(Snapshot {
+            system: Default::default(),
             cpu: None,
             logical_cpus: 1,
             mem: None,
             swap: None,
             load: None,
             processes: Some(vec![Process {
+                metrics: Default::default(),
                 id: Identity::test(4242, 1),
                 parent_pid: 1,
                 name: "worker".to_owned(),
@@ -578,6 +698,7 @@ mod tests {
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         let id = Identity::test(i32::MAX, 1);
         let process = Process {
+            metrics: Default::default(),
             id,
             parent_pid: 1,
             name: "original".to_owned(),
@@ -589,6 +710,7 @@ mod tests {
             status: ProcessStatus::Runnable,
         };
         let sample = |processes| Snapshot {
+            system: Default::default(),
             cpu: None,
             logical_cpus: 1,
             mem: None,
@@ -625,10 +747,10 @@ mod tests {
     }
 
     #[test]
-    fn copy_notice_expires_at_its_deadline() {
+    fn footer_notice_expires_at_its_deadline() {
         let mut app = App::default();
-        app.show_notice("Copied command".to_owned(), Some(COPY_NOTICE_DURATION));
-        let deadline = app.notice.as_ref().unwrap().expires_at.unwrap();
+        app.show_notice("Copied command".to_owned());
+        let deadline = app.notice.as_ref().unwrap().expires_at;
 
         assert!(!app.expire_notice(deadline - Duration::from_millis(1)));
         assert_eq!(app.notice(), Some("Copied command"));

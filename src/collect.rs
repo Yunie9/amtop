@@ -47,7 +47,7 @@ const _: () = {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Identity {
     pub pid: i32,
-    started: (u64, u64),
+    pub started: (u64, u64),
 }
 
 impl Identity {
@@ -100,8 +100,38 @@ impl ProcessStatus {
     }
 }
 
+#[derive(Clone, Default)]
+pub struct Metrics {
+    pub uid: u32,
+    pub runnable: i32,
+    pub times: Option<[f64; 2]>,
+    pub valid: bool,
+    pub cores: usize,
+    pub hot: bool,
+    pub percent: Option<f64>,
+    pub elapsed: Option<u64>,
+    pub parent: Option<String>,
+}
+
+impl Metrics {
+    pub fn time(&self) -> Option<f64> {
+        self.times.map(|[u, s]| u + s)
+    }
+}
+
+#[derive(Default)]
+pub struct System {
+    pub split: Option<[f64; 3]>,
+    pub ram: Option<[u64; 3]>,
+    pub uptime: Option<u64>,
+    pub now: Option<u64>,
+    pub swap_total: Option<u64>,
+    pub at: Option<Instant>,
+}
+
 #[derive(Clone)]
 pub struct Process {
+    pub metrics: Metrics,
     pub id: Identity,
     pub parent_pid: u32,
     pub name: String,
@@ -123,6 +153,7 @@ impl Process {
 }
 
 pub struct Snapshot {
+    pub system: System,
     pub cpu: Option<f64>,
     pub logical_cpus: usize,
     pub mem: Option<(u64, u64)>,
@@ -184,7 +215,7 @@ fn cpu_ticks(host: &Port) -> Option<Vec<CpuTicks>> {
     Some(unsafe { slice::from_raw_parts(buffer.data.cast::<CpuTicks>(), cores as usize) }.to_vec())
 }
 
-fn cpu_percent(previous: &[CpuTicks], current: &[CpuTicks]) -> Option<f64> {
+fn cpu_percent(previous: &[CpuTicks], current: &[CpuTicks]) -> Option<[f64; 3]> {
     if previous.len() != current.len() {
         return None;
     }
@@ -196,11 +227,18 @@ fn cpu_percent(previous: &[CpuTicks], current: &[CpuTicks]) -> Option<f64> {
         }
     }
     let total: u64 = deltas.iter().sum();
-    let busy = total - deltas[libc::CPU_STATE_IDLE as usize];
-    (total > 0).then(|| 100.0 * busy as f64 / total as f64)
+    let ticks = |state: i32| deltas[state as usize];
+    (total > 0).then(|| {
+        [
+            ticks(libc::CPU_STATE_USER) + ticks(libc::CPU_STATE_NICE),
+            ticks(libc::CPU_STATE_SYSTEM),
+            ticks(libc::CPU_STATE_IDLE),
+        ]
+        .map(|v| 100. * v as f64 / total as f64)
+    })
 }
 
-fn memory_used(host: &Port, page_size: u64) -> Option<u64> {
+fn memory_used(host: &Port, page_size: u64) -> Option<[u64; 3]> {
     let mut vm = MaybeUninit::<libc::vm_statistics64>::zeroed();
     // The required fields are all in HOST_VM_INFO64 REV1, before swapped_count.
     let mut count = (offset_of!(libc::vm_statistics64, swapped_count) / size_of::<i32>()) as u32;
@@ -220,10 +258,7 @@ fn memory_used(host: &Port, page_size: u64) -> Option<u64> {
     // The compressor's physical pages are what vm_stat reports as
     // "Pages occupied by compressor". Use those to account for RAM in use.
     let app = vm.internal_page_count.saturating_sub(vm.purgeable_count);
-    Some(
-        (u64::from(app) + u64::from(vm.wire_count) + u64::from(vm.compressor_page_count))
-            * page_size,
-    )
+    Some([app, vm.wire_count, vm.compressor_page_count].map(|v| u64::from(v) * page_size))
 }
 
 fn sysctl_value<T: Copy>(name: &CStr) -> io::Result<T> {
@@ -533,7 +568,8 @@ impl Collector {
 
     pub fn sample(&mut self) -> Snapshot {
         let ticks = cpu_ticks(&self.host);
-        let cpu = match (&self.previous_ticks, &ticks) {
+        let at = Instant::now();
+        let split = match (&self.previous_ticks, &ticks) {
             (Some(before), Some(after)) => cpu_percent(before, after),
             _ => None,
         };
@@ -544,22 +580,55 @@ impl Collector {
             self.cores = ticks.len();
         }
         self.previous_ticks = ticks;
-        let mem = memory_used(&self.host, self.page_size)
-            .zip(self.total_memory.filter(|&total| total > 0));
-        let swap = sysctl_value::<libc::xsw_usage>(c"vm.swapusage")
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
             .ok()
-            .map(|value| value.xsu_used);
+            .map(|d| d.as_secs());
+        let uptime = sysctl_value::<libc::timeval>(c"kern.boottime")
+            .ok()
+            .and_then(|t| now?.checked_sub(t.tv_sec as u64));
+        let ram = memory_used(&self.host, self.page_size);
+        let mem = ram
+            .map(|v| v.iter().sum::<u64>())
+            .zip(self.total_memory.filter(|&total| total > 0));
+        let swap_info = sysctl_value::<libc::xsw_usage>(c"vm.swapusage").ok();
+        let swap = swap_info.map(|v| v.xsu_used);
         let mut load = [0.0; 3];
         let load = (unsafe { libc::getloadavg(load.as_mut_ptr(), 3) } == 3).then_some(load);
         let mut times = HashMap::new();
         let processes = pids().map(|pids| {
-            pids.into_iter()
+            let mut list: Vec<_> = pids
+                .into_iter()
                 .filter_map(|pid| self.process(pid, &mut times))
-                .collect()
+                .collect();
+            let parents: HashMap<_, _> = list
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (p.id.pid, i))
+                .collect();
+            for i in 0..list.len() {
+                let p = &list[i];
+                let parent = parents
+                    .get(&(p.parent_pid as i32))
+                    .map(|&idx| &list[idx])
+                    .filter(|q| q.id.started <= p.id.started)
+                    .map(|q| q.name.clone());
+                list[i].metrics.parent = parent;
+                list[i].metrics.elapsed = now.and_then(|t| t.checked_sub(list[i].id.started.0));
+            }
+            list
         });
         self.previous_times = times;
         Snapshot {
-            cpu,
+            system: System {
+                split,
+                ram,
+                uptime,
+                now,
+                swap_total: swap_info.map(|v| v.xsu_total),
+                at: Some(at),
+            },
+            cpu: split.map(|[u, s, _]| u + s),
             logical_cpus: self.cores,
             mem,
             swap,
@@ -580,18 +649,15 @@ impl Collector {
         let now = Instant::now();
         // Subtract integer counters for this process incarnation first, then
         // convert the delta to seconds and normalize to logical CPU capacity.
-        let cpu = self
-            .nanos_per_tick
-            .and_then(|nanos_per_tick| {
-                let &(before, last) = self.previous_times.get(&id)?;
-                let elapsed = now.duration_since(before).as_secs_f64();
-                let delta = runtime.checked_sub(last)?;
-                (elapsed > 0.0).then(|| {
-                    let seconds = delta as f64 * nanos_per_tick / 1e9;
-                    (100.0 * seconds / elapsed / self.cores as f64).min(100.0)
-                })
+        let cpu = self.nanos_per_tick.and_then(|nanos_per_tick| {
+            let &(before, last) = self.previous_times.get(&id)?;
+            let elapsed = now.duration_since(before).as_secs_f64();
+            let delta = runtime.checked_sub(last)?;
+            (elapsed > 0.0).then(|| {
+                let seconds = delta as f64 * nanos_per_tick / 1e9;
+                (100.0 * seconds / elapsed / self.cores as f64).min(100.0)
             })
-            .unwrap_or(0.0);
+        });
         let name = process_name(pid, &bsd);
         let mem = footprint(pid);
         let command = command(pid, &bsd, &mut self.args);
@@ -606,10 +672,23 @@ impl Collector {
             .clone();
         times.insert(id, (now, runtime));
         Some(Process {
+            metrics: Metrics {
+                uid: bsd.pbi_uid,
+                runnable: task.pti_numrunning,
+                valid: cpu.is_some(),
+                cores: self.cores,
+                times: self.nanos_per_tick.map(|k| {
+                    [task.pti_total_user, task.pti_total_system].map(|t| t as f64 * k / 1e9)
+                }),
+                percent: mem
+                    .zip(self.total_memory.filter(|&t| t > 0))
+                    .map(|(m, t)| 100. * m as f64 / t as f64),
+                ..Default::default()
+            },
             id,
             parent_pid: bsd.pbi_ppid,
             name,
-            cpu,
+            cpu: cpu.unwrap_or_default(),
             mem,
             threads: task.pti_threadnum,
             user,
@@ -635,8 +714,49 @@ pub fn send_signal(id: Identity, signal: i32) -> io::Result<()> {
     Ok(())
 }
 
+pub fn local_timestamp(seconds: u64) -> String {
+    let Ok(t) = libc::time_t::try_from(seconds) else {
+        return "-".into();
+    };
+    let mut tm = MaybeUninit::uninit();
+    // localtime_r initializes caller-owned storage on success.
+    if unsafe { libc::localtime_r(&t, tm.as_mut_ptr()) }.is_null() {
+        return "-".into();
+    }
+    let d = unsafe { tm.assume_init() };
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        d.tm_year + 1900,
+        d.tm_mon + 1,
+        d.tm_mday,
+        d.tm_hour,
+        d.tm_min,
+        d.tm_sec
+    )
+}
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cpu_split_includes_nice_and_handles_wrap() {
+        let before = [0; libc::CPU_STATE_MAX as usize];
+        let mut after = before;
+        after[libc::CPU_STATE_USER as usize] = 15;
+        after[libc::CPU_STATE_NICE as usize] = 5;
+        after[libc::CPU_STATE_SYSTEM as usize] = 10;
+        after[libc::CPU_STATE_IDLE as usize] = 70;
+        assert_eq!(
+            super::cpu_percent(&[before], &[after]),
+            Some([20., 10., 70.])
+        );
+        assert!(super::cpu_percent(&[after], &[after]).is_none());
+        let mut wrapped = before;
+        wrapped[0] = u32::MAX;
+        assert_eq!(
+            super::cpu_percent(&[wrapped], &[before]),
+            Some([100., 0., 0.])
+        );
+    }
+
     use super::format_command;
 
     #[test]

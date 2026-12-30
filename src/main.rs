@@ -20,7 +20,7 @@ mod macos {
         env,
         io::{self, Write},
         process::{Command, Stdio},
-        sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
+        sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
         thread,
         time::{Duration, Instant},
     };
@@ -39,7 +39,7 @@ mod macos {
     };
 
     use crate::{
-        app::{Action, App, COPY_NOTICE_DURATION},
+        app::{Action, App},
         collect::{Collector, Snapshot, send_signal},
         kitty_graphics::KittyGraphics,
         terminal_probe, ui,
@@ -52,12 +52,9 @@ mod macos {
     enum Update {
         Sample {
             generation: u64,
-            snapshot: Snapshot,
+            snapshot: Box<Snapshot>,
         },
-        Notice {
-            message: String,
-            duration: Option<Duration>,
-        },
+        Notice(String),
     }
 
     fn restore_terminal() {
@@ -113,7 +110,8 @@ mod macos {
                 .is_some_and(|name| name == "xterm-ghostty" || name == "xterm-kitty");
 
         let (actions, worker_actions) = mpsc::channel();
-        let (worker_updates, updates) = mpsc::channel();
+        // Bound queued process tables if the terminal stops accepting output.
+        let (worker_updates, updates) = mpsc::sync_channel(2);
         thread::Builder::new()
             .name("sampler".into())
             .spawn(move || sample(worker_actions, worker_updates))?;
@@ -131,13 +129,13 @@ mod macos {
                         snapshot,
                     }) => {
                         if generation == app.generation && !app.paused {
-                            app.update(snapshot);
+                            app.update(*snapshot);
                             redraw = true;
                             graphs_dirty = true;
                         }
                     }
-                    Ok(Update::Notice { message, duration }) => {
-                        app.show_notice(message, duration);
+                    Ok(Update::Notice(message)) => {
+                        app.show_notice(message);
                         redraw = true;
                     }
                     Err(mpsc::TryRecvError::Empty) => break,
@@ -154,7 +152,8 @@ mod macos {
                 process_area = ui::process_area(area);
                 app.set_page_rows(usize::from(process_area.height.saturating_sub(1)));
                 app.set_horizontal_limit(ui::max_horizontal_offset(process_area, &app));
-                let show_graphs = app.detail.is_none() && app.overlay.is_none();
+                let show_graphs = app.overlay.is_none();
+                let data = app.detail_plots();
                 if graphs_visible
                     && !show_graphs
                     && let Some(graphics) = &mut graphics.0
@@ -166,7 +165,8 @@ mod macos {
                 let mut detail_bounds = (0, 0);
                 terminal.draw(|frame| {
                     if let Some(detail) = &app.detail {
-                        detail_bounds = ui::render_detail(frame, &app, detail);
+                        (detail_bounds, plots) =
+                            ui::render_detail(frame, &app, detail, &data, graphics.0.is_some());
                     } else {
                         plots = ui::render(frame, &app, graphics.0.is_some());
                     }
@@ -179,7 +179,11 @@ mod macos {
                     graphics.update(
                         terminal.backend_mut(),
                         plots,
-                        [&app.cpu_history, &app.mem_history],
+                        if app.detail.is_some() {
+                            [&data.cpu, &data.memory]
+                        } else {
+                            [&app.cpu_history, &app.mem_history]
+                        },
                         &ui::DOT_COLORS,
                     )?;
                     terminal.backend_mut().flush()?;
@@ -191,9 +195,11 @@ mod macos {
             if event::poll(Duration::from_millis(75))? {
                 match event::read()? {
                     Event::Key(key) if key.kind != KeyEventKind::Release => {
+                        let was_detail = app.detail.is_some();
                         if !app.key(key, &actions) {
                             return Ok(());
                         }
+                        graphs_dirty |= was_detail != app.detail.is_some();
                         redraw = true;
                     }
                     Event::Mouse(mouse)
@@ -246,7 +252,7 @@ mod macos {
         written
     }
 
-    fn sample(actions: Receiver<Action>, updates: Sender<Update>) {
+    fn sample(actions: Receiver<Action>, updates: SyncSender<Update>) {
         let mut collector = Collector::new();
         let mut deadline = Instant::now();
         let mut paused = false;
@@ -273,13 +279,7 @@ mod macos {
                         Ok(()) => format!("Sent {name} to PID {}", id.pid),
                         Err(error) => format!("{name} · PID {} · {error}", id.pid),
                     };
-                    if updates
-                        .send(Update::Notice {
-                            message,
-                            duration: None,
-                        })
-                        .is_err()
-                    {
+                    if updates.send(Update::Notice(message)).is_err() {
                         break;
                     }
                 }
@@ -288,19 +288,13 @@ mod macos {
                         Ok(()) => notice,
                         Err(error) => format!("Copy failed for PID {pid} · {error}"),
                     };
-                    if updates
-                        .send(Update::Notice {
-                            message,
-                            duration: Some(COPY_NOTICE_DURATION),
-                        })
-                        .is_err()
-                    {
+                    if updates.send(Update::Notice(message)).is_err() {
                         break;
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {
                     let started = Instant::now();
-                    let snapshot = collector.sample();
+                    let snapshot = Box::new(collector.sample());
                     if updates
                         .send(Update::Sample {
                             generation,
@@ -320,12 +314,15 @@ mod macos {
 
 #[cfg(target_os = "macos")]
 fn main() -> std::io::Result<()> {
-    let usage =
-        "Usage: amtop\n  Charts use Kitty graphics when available, with Braille as a fallback.";
+    let usage = "Usage: amtop [--help | --version]\n  Charts use Kitty graphics when available, with Braille as a fallback.";
     match std::env::args_os().skip(1).collect::<Vec<_>>().as_slice() {
         [] => macos::run(),
         // Existing launch commands can keep this argument.
         [arg] if arg == "--graphics" => macos::run(),
+        [arg] if arg == "--version" || arg == "-V" => {
+            println!("amtop {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
         [arg] if arg == "--help" || arg == "-h" => {
             println!("{usage}");
             Ok(())

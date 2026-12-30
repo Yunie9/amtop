@@ -161,6 +161,11 @@ impl Raster {
         let spacing = height / rows;
         let columns = (width / spacing).max(1);
         let dot_size = (spacing * 2 / 5).clamp(1, width);
+        let palette = if history.bounds.is_some() {
+            [crate::history::MEMORY_COLOR; PALETTE_SIZE]
+        } else {
+            *palette
+        };
         let palette = palette.map(|color| match color {
             Color::Rgb(r, g, b) => [r, g, b, 255],
             _ => [255; 4],

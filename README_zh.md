@@ -10,7 +10,7 @@
 
 ![Ghostty 中的 amtop，实时 CPU 和内存趋势图下方是按内存占用排序的进程列表](docs/amtop-preview.png)
 
-<sub>截图来自 Ghostty。支持 Kitty 图形协议的终端显示像素点图，其他终端自动使用盲文点阵。</sub>
+<sub>截图为 Ghostty 中的 v0.2.0。支持 Kitty 图形协议的终端显示像素点图，其他终端自动使用盲文点阵。</sub>
 
 ## 安装
 
@@ -39,10 +39,12 @@ curl -fsSL https://raw.githubusercontent.com/Yunie9/amtop/main/install.sh | sh
 安装稳定版 Rust 和 Xcode 命令行工具后运行
 
 ```sh
-cargo install --locked --git https://github.com/Yunie9/amtop.git --tag v0.2.0
+cargo install --locked --git https://github.com/Yunie9/amtop.git --tag v0.3.0
 ```
 
 </details>
+
+运行 `amtop --version` 可以确认当前终端使用的版本。
 
 ## 从 47 个匹配结果里找到目标进程
 
@@ -55,6 +57,8 @@ cargo install --locked --git https://github.com/Yunie9/amtop.git --tag v0.2.0
 ### 2 · 按 Enter 看完整命令
 
 选中 **PID 99829**，按 **Enter**。列表里只看得到命令开头，详情页末尾的 `codegraph.js serve --mcp` 才说明它在运行 CodeGraph 的 MCP 服务。按 `c` 复制 PID，按 `C` 复制完整命令。
+
+从启动 amtop 开始，每个进程都会保留最近 60 秒的历史。打开详情即可回看，内存图的上下界会根据近期用量调整。
 
 ![node 进程详情，显示父进程、内存占用、线程数、状态和 CodeGraph 启动参数](docs/amtop-details.png)
 
@@ -79,7 +83,7 @@ cargo install --locked --git https://github.com/Yunie9/amtop.git --tag v0.2.0
 | ← / → 或触摸板左右滑动 | 横向滚动进程表 |
 | `g` / `G` | 跳到首行 / 尾行 |
 | Page Up / Page Down | 向上 / 向下翻页 |
-| `s` / `r` | 循环切换 CPU%、MEM、PID、NAME 排序 / 反转排序方向 |
+| `s` / `r` | 循环切换 PID、Name、CPU%、Memory、State、Threads、CPU time 排序 / 反转主排序方向。同值按名称、PID 升序排列 |
 | `/` | 按名称或 PID 过滤 |
 | Enter | 在过滤编辑中应用过滤，或打开选中进程的详情 |
 | `c` | 将选中进程的 PID 复制到剪贴板 |
@@ -95,6 +99,10 @@ cargo install --locked --git https://github.com/Yunie9/amtop.git --tag v0.2.0
 
 ## 如何读懂数字
 
-- **内存**采用 macOS 活动监视器的物理内存占用口径，包含计入该进程的压缩内存。
-- **CPU** 按整机算力计算。10 个逻辑核心中有一个满载时，约为 10%。
-- **权限** 日常使用普通账户即可。读不到内存时显示 `-`，读不到命令时显示 `[进程名]`。使用 sudo 可能看到更多数据，部分系统进程仍受保护。
+- **Load average** 依次显示过去 1、5、15 分钟的平均负载。灰蓝色小图显示最近一分钟的变化，按当前窗口内的峰值缩放。
+- **CPU%** 按整机算力计算。在 10 个逻辑核心的 Mac 上，一个满载线程约占 10%。黄色、橙色和红色分别表示用量达到 0.5、0.9 和 2 个逻辑核心。连续三次达到 0.9 核时出现 `!`，提醒你检查持续占用。
+- **CPU time** 是所有线程累计使用的 CPU 时间。多线程并行时，它可能超过进程从启动至今的时长。
+- **Memory** 沿用 macOS 活动监视器的物理内存占用口径，包含计入该进程的压缩内存。**Memory%** 是它占物理内存总量的比例，两列共用排序。amtop 按 1 KB = 1024 字节、1 MB = 1024 KB 换算。对照活动监视器时，请核对同一 PID，并留意单位和刷新时间的差异。
+- **Processes** 统计本轮成功读取的进程。搜索只过滤列表。Runnable 表示有线程可运行，Sleeping 表示正在等待，Stopped 表示已暂停。
+
+日常使用普通账户即可。读不到的内存显示为 `-`，读不到的命令显示为 `[进程名]`。使用 sudo 可能看到更多数据，部分系统进程仍受保护。

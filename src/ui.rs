@@ -34,15 +34,112 @@ pub const DOT_COLORS: [Color; 10] = [
 ];
 const BANDED_PLOT_ROWS: u16 = DOT_COLORS.len() as u16 / 2;
 const MAX_GRAPH_ROWS: u16 = BANDED_PLOT_ROWS + 2;
-const COMMAND_LABEL: &str = "COMMAND";
+const COMMAND_LABEL: &str = "Command";
 const MAX_PROCESS_ROW_WIDTH: usize = 1024;
+
+fn clock(seconds: u64) -> String {
+    let h = seconds / 3600;
+    if h >= 100 {
+        format!("{}d{:02}h{:02}", h / 24, h % 24, seconds / 60 % 60)
+    } else {
+        format!("{h:02}:{:02}:{:02}", seconds / 60 % 60, seconds % 60)
+    }
+}
+fn time_text(value: Option<f64>) -> String {
+    value.map_or_else(|| "-".into(), |s| clock(s as u64))
+}
+fn state_style(status: ProcessStatus, selected: bool) -> Style {
+    let color = match status {
+        ProcessStatus::Runnable => Color::Rgb(112, 208, 155),
+        ProcessStatus::Sleeping if selected => Color::Rgb(205, 218, 222),
+        ProcessStatus::Sleeping => Color::Rgb(146, 155, 166),
+        ProcessStatus::Stopped => Color::LightYellow,
+        ProcessStatus::Starting => Color::LightBlue,
+        ProcessStatus::Unknown => Color::Rgb(189, 164, 208),
+    };
+    let style = Style::new().fg(color);
+    if status == ProcessStatus::Stopped {
+        style.bold()
+    } else {
+        style
+    }
+}
+fn cpu_style(p: &crate::collect::Process, selected: bool) -> Style {
+    let base = Style::new();
+    let load = p.cpu * p.metrics.cores as f64;
+    if !p.metrics.valid {
+        base
+    } else if load >= 200. {
+        base.fg(Color::Rgb(255, 113, 111)).bold()
+    } else if load >= 90. {
+        base.fg(Color::Rgb(255, 165, 90)).bold()
+    } else if load >= 50. {
+        base.light_yellow()
+    } else if load == 0. && !selected {
+        base.fg(Color::Rgb(139, 150, 160))
+    } else {
+        base
+    }
+}
+fn summary_extra(frame: &mut Frame, app: &App, summary: Rect, cpu: Rect, mem: Rect) {
+    if summary.height > 1 {
+        process_line(
+            frame,
+            app,
+            Rect::new(summary.x, summary.bottom() - 1, summary.width, 1),
+        );
+    }
+    let Some(s) = &app.snapshot else { return };
+    let mut footer = |area: Rect, labels: [String; 2]| {
+        if area.height < 3 {
+            return;
+        }
+        if let Some(text) = labels
+            .into_iter()
+            .find(|s| s.len() + 4 <= area.width as usize)
+        {
+            frame
+                .buffer_mut()
+                .set_string(area.x + 2, area.bottom() - 1, text, Style::new().gray());
+        }
+    };
+    if let Some([u, s, i]) = s.system.split {
+        footer(
+            cpu,
+            [
+                format!(" User {u:.1}%  System {s:.1}%  Idle {i:.1}% "),
+                format!(" User {u:.0}% System {s:.0}% Idle {i:.0}% "),
+            ],
+        );
+    }
+    if let Some([a, w, c]) = s.system.ram.map(|v| v.map(|b| format_bytes(b, 2))) {
+        footer(
+            mem,
+            [
+                format!(" App {a}  Wired {w}  Compressed {c} "),
+                format!(" Apps {a} Wired {w} "),
+            ],
+        );
+    }
+}
 
 fn sections(area: Rect) -> [Rect; 5] {
     // The side-by-side charts share at most a quarter of the terminal rows.
+    let full = area.height >= 18 && area.width >= 60;
     let graph_rows = (area.height / 4).min(MAX_GRAPH_ROWS);
-    let graph_rows = if graph_rows >= 3 { graph_rows } else { 0 };
+    let graph_rows = if area.width >= 60 && graph_rows >= 3 {
+        graph_rows
+    } else {
+        0
+    };
     let [summary, charts, processes, footer] = Layout::vertical([
-        Constraint::Length(1),
+        Constraint::Length(if full {
+            3
+        } else if area.height >= 24 {
+            2
+        } else {
+            1
+        }),
         Constraint::Length(graph_rows),
         Constraint::Min(0),
         Constraint::Length(1),
@@ -70,12 +167,27 @@ pub fn max_horizontal_offset(processes: Rect, app: &App) -> usize {
 pub fn render(frame: &mut Frame, app: &App, pixel_charts: bool) -> [Rect; 2] {
     let area = frame.area();
     let [summary, cpu, mem, processes, footer] = sections(area);
-    render_summary(frame, app, summary, cpu.height > 0);
     let plots = [
-        chart(frame, cpu, "CPU", CPU, &app.cpu_history, pixel_charts),
-        chart(frame, mem, "Memory", MEM, &app.mem_history, pixel_charts),
+        chart(frame, cpu, "", CPU, &app.cpu_history, pixel_charts),
+        chart(frame, mem, "", MEM, &app.mem_history, pixel_charts),
     ];
 
+    let full = summary.height == 3;
+    if full {
+        system_line(frame, app, summary);
+    }
+    render_summary(
+        frame,
+        app,
+        Rect {
+            y: summary.y + u16::from(full),
+            height: summary.height.min(1),
+            ..summary
+        },
+        cpu,
+        mem,
+    );
+    summary_extra(frame, app, summary, cpu, mem);
     render_processes(frame, processes, app);
     render_footer(frame, footer, app);
     if let Some(overlay) = &app.overlay {
@@ -84,28 +196,31 @@ pub fn render(frame: &mut Frame, app: &App, pixel_charts: bool) -> [Rect; 2] {
     plots
 }
 
-pub fn render_detail(frame: &mut Frame, app: &App, detail: &ProcessDetail) -> (usize, usize) {
+pub fn render_detail(
+    frame: &mut Frame,
+    app: &App,
+    detail: &ProcessDetail,
+    data: &crate::history::Plots,
+    pixels: bool,
+) -> ((usize, usize), [Rect; 2]) {
     let area = frame.area();
     let process = &detail.process;
     let notice = app.notice();
     let status = if detail.available {
         let label = process.status.label();
-        let value = match process.status {
-            ProcessStatus::Stopped => label.yellow().bold(),
-            _ => label.gray(),
-        };
+        let value = Span::styled(label, state_style(process.status, false));
         Line::from(vec!["State ".gray(), value])
     } else {
         Line::from("Process unavailable · last sample".yellow())
     };
     let notice_rows = u16::from(notice.is_some() && area.height >= 4);
     let signals = [
-        ("p", "SIGSTOP"),
-        ("R", "SIGCONT"),
-        ("x", "SIGTERM"),
-        ("K", "SIGKILL"),
+        ("p", "Pause"),
+        ("R", "Resume"),
+        ("x", "End"),
+        ("K", "Force quit"),
     ];
-    // Each action takes nine columns, and the separator takes three.
+    // Keep the longest pair (Quit and Force quit) together when possible.
     let signals_per_row = match area.width {
         45.. => 4,
         21.. => 2,
@@ -139,23 +254,110 @@ pub fn render_detail(frame: &mut Frame, app: &App, detail: &ProcessDetail) -> (u
     let body = block.inner(panel);
     frame.render_widget(block, panel);
 
-    let pid = format!("PID {}   PPID {}", process.id.pid, process.parent_pid);
-    let user = format!("User {}", process.user);
+    let m = &process.metrics;
+    let parent = m
+        .parent
+        .as_ref()
+        .map(|s| format!(" ({s})"))
+        .unwrap_or_default();
+    let pid = format!(
+        "PID {}   Parent {}{parent}",
+        process.id.pid, process.parent_pid
+    );
+    let user = format!(
+        "User {} ({})   Threads {} runnable / {}",
+        process.user, m.uid, m.runnable, process.threads
+    );
     let mem = process
         .mem
-        .map_or_else(|| "-".to_owned(), |bytes| format_bytes(bytes, 2));
-    let metrics = format!(
-        "CPU {:.1}%   Physical MEM {mem}   Threads {}",
-        process.cpu, process.threads
+        .map_or_else(|| "-".to_string(), |b| format_bytes(b, 2));
+    let pct = m
+        .percent
+        .map_or_else(String::new, |v| format!(" ({v:.1}%)"));
+    let cpu = format!("{}{:.1}%", if m.hot { "!" } else { "" }, process.cpu);
+    let elapsed = m.elapsed.map_or_else(|| "-".to_string(), clock);
+    let started = crate::collect::local_timestamp(process.id.started.0);
+    let times = format!(
+        "CPU time {}   User {}   System {}",
+        time_text(m.time()),
+        time_text(m.times.map(|v| v[0])),
+        time_text(m.times.map(|v| v[1]))
     );
-    let width = usize::from(body.width);
+    let wide = area.width >= 80 && area.height >= 18;
+    let height = if wide {
+        (area.height / 4).clamp(5, 7)
+    } else {
+        0
+    };
+    let [plots, body] =
+        Layout::vertical([Constraint::Length(height), Constraint::Min(1)]).areas(body);
+    let mut bounds = [Rect::default(); 2];
+    if wide {
+        let [left, right] = Layout::horizontal([Constraint::Fill(1); 2])
+            .spacing(1)
+            .areas(plots);
+        bounds[0] = chart(
+            frame,
+            left,
+            &format!("CPU {cpu} · 60s"),
+            CPU,
+            &data.cpu,
+            pixels,
+        );
+        if data.memory.bounds.is_some() {
+            bounds[1] = chart(
+                frame,
+                right,
+                &format!("Physical memory {mem}{pct}"),
+                MEM,
+                &data.memory,
+                pixels,
+            );
+        } else {
+            frame.render_widget(
+                Paragraph::new("No memory samples").dark_gray().block(
+                    Block::bordered()
+                        .title("Physical memory".magenta())
+                        .border_style(Style::new().dark_gray()),
+                ),
+                right,
+            );
+        }
+    }
+    let width = body.width as usize;
     let command = process.display_command();
     let mut lines: Vec<_> = wrap_cells(&process.name, width)
         .into_iter()
-        .map(|name| Line::from(name.bold().cyan()))
+        .map(|s| Line::from(s.bold().cyan()))
         .collect();
-    for field in [&pid, &user, &metrics] {
+    lines.extend(wrap_cells(&pid, width).into_iter().map(Line::raw));
+    lines.push(Line::from(vec![
+        "CPU ".into(),
+        Span::styled(cpu, cpu_style(process, false)),
+    ]));
+    let physical = format!("Physical memory {mem}{pct}");
+    if width >= lines.last().unwrap().width() + 3 + physical.len() {
+        lines
+            .last_mut()
+            .unwrap()
+            .push_span(format!("   {physical}"));
+    } else {
+        lines.push(Line::from(physical));
+    }
+    let dates = format!("Started {started}   Elapsed {elapsed}");
+    for field in [&user, &dates, &times] {
         lines.extend(wrap_cells(field, width).into_iter().map(Line::raw));
+    }
+    if !wide {
+        for (label, h, color) in [("CPU ", &data.cpu, CPU), ("Memory ", &data.memory, MEM)] {
+            lines.push(Line::from(
+                format!(
+                    "{label}{}",
+                    h.compact(width.saturating_sub(label.len()).min(60))
+                )
+                .fg(color),
+            ));
+        }
     }
     lines.push(Line::default());
     lines.push(Line::from("Command".bold()));
@@ -189,8 +391,8 @@ pub fn render_detail(frame: &mut Frame, app: &App, detail: &ProcessDetail) -> (u
         ("Esc", "Back"),
         ("?", "Help"),
         ("↑/↓", "Scroll"),
-        ("c", "PID"),
-        ("C", "Cmd"),
+        ("c", "Copy ID"),
+        ("C", "Copy command"),
         ("PgUp/PgDn", "Page"),
     ];
     frame.render_widget(
@@ -204,7 +406,7 @@ pub fn render_detail(frame: &mut Frame, app: &App, detail: &ProcessDetail) -> (u
     if let Some(overlay) = &app.overlay {
         render_overlay(frame, area, overlay, true);
     }
-    (max_scroll, page_rows)
+    ((max_scroll, page_rows), bounds)
 }
 
 // Wrap sanitized, single-line process fields in terminal cells without splitting graphemes.
@@ -238,9 +440,232 @@ fn wrap_cells(text: &str, width: usize) -> Vec<&str> {
     lines
 }
 
-fn render_summary(frame: &mut Frame, app: &App, area: Rect, show_history_progress: bool) {
+fn chart_heading(
+    frame: &mut Frame,
+    area: Rect,
+    label: &str,
+    color: Color,
+    value: &str,
+    extra: &str,
+) {
+    let title = Line::from(vec![
+        format!(" {label} ").fg(color),
+        value.to_owned().white().bold(),
+        " ".into(),
+    ]);
+    let inset = if area.width < 35 { 1 } else { 2 };
+    let available = area.width.saturating_sub(2 * inset);
+    let width = title.width() as u16;
+    frame
+        .buffer_mut()
+        .set_line(area.x + inset, area.y, &title, available);
+    if !extra.is_empty() && width + 3 + extra.len() as u16 <= available {
+        frame.buffer_mut().set_string(
+            area.right() - inset - 2 - extra.len() as u16,
+            area.y,
+            format!(" {extra} "),
+            Style::new().gray(),
+        );
+    }
+}
+
+// Keep the same left rail on all three rows, even as counters change width.
+const MUTED: Color = Color::Rgb(156, 170, 186);
+const RULE: Color = Color::Rgb(83, 101, 117);
+
+fn brand() -> Line<'static> {
+    let mint = Color::Rgb(94, 234, 212);
+    Line::from(vec![
+        "  ◈ ".fg(mint),
+        "am".fg(Color::Rgb(230, 237, 243)).bold(),
+        "top".fg(mint).bold(),
+        "    │ ".fg(RULE),
+    ])
+}
+
+fn rail(label: &str, color: Color) -> Line<'static> {
+    Line::from(vec![
+        format!(" {label:<12}").fg(color).bold(),
+        "│ ".fg(RULE),
+    ])
+}
+fn divider(compact: bool) -> Span<'static> {
+    (if compact { "│" } else { " │ " }).fg(Color::Rgb(110, 131, 148))
+}
+
+fn metric(line: &mut Line<'static>, label: &str, value: String, color: Color) {
+    line.push_span(format!("{label} ").fg(MUTED));
+    line.push_span(value.fg(color));
+}
+fn system_line(frame: &mut Frame, app: &App, area: Rect) {
     let sample = app.snapshot.as_ref();
-    let (separator, load_width) = match area.width {
+    let sys = sample.map(|s| &s.system);
+    let now = sys.and_then(|s| s.now);
+    let time = now.map(crate::collect::local_timestamp).unwrap_or_default();
+    let time = time.get(11..).unwrap_or("--:--:--");
+    let up = sys.and_then(|s| s.uptime);
+    let boot = up
+        .and_then(|n| now?.checked_sub(n))
+        .map(crate::collect::local_timestamp)
+        .unwrap_or_else(|| "-".into());
+    let duration = up.map_or_else(
+        || "-".into(),
+        |n| format!("{}d {:02}h {:02}m", n / 86400, n / 3600 % 24, n / 60 % 60),
+    );
+    let used = sample
+        .and_then(|s| s.swap)
+        .map_or_else(|| "-".into(), |v| format_bytes(v, 2));
+    let swap = sys.and_then(|s| s.swap_total).map_or_else(
+        || used.clone(),
+        |n| format!("{used} / {}", format_bytes(n, 2)),
+    );
+    let width = area.width as usize;
+    for level in (0..=4).rev() {
+        let mut line = brand();
+        if level >= 3 {
+            metric(&mut line, "Time", time.into(), Color::White)
+        } else {
+            line.push_span(time.to_string().white());
+        }
+        let rule = divider(level == 3 || level == 0);
+        line.push_span(rule.clone());
+        if level >= 2 {
+            metric(&mut line, "System started", boot.clone(), Color::Gray);
+            line.push_span("  ");
+        }
+        metric(&mut line, "Uptime", duration.clone(), Color::White);
+        line.push_span(rule);
+        metric(
+            &mut line,
+            "Swap",
+            if level > 0 {
+                swap.clone()
+            } else {
+                used.clone()
+            },
+            Color::Gray,
+        );
+        if line.width() <= width || level == 0 {
+            frame.render_widget(line, Rect { height: 1, ..area });
+            break;
+        }
+    }
+}
+const TREND_COLOR: Color = Color::Rgb(83, 105, 123);
+const MIN_TREND: usize = 12;
+const MAX_TREND: usize = 28;
+
+fn trend_width(room: usize) -> usize {
+    if room < MIN_TREND {
+        0
+    } else {
+        room.min(MAX_TREND)
+    }
+}
+
+fn load_line(frame: &mut Frame, app: &App, area: Rect) {
+    let mut line = rail("Load average", LOAD);
+    let sample = app.snapshot.as_ref();
+    let cores = sample.map_or(1, |s| s.logical_cpus);
+    for index in 0..3 {
+        if index > 0 {
+            line.push_span(" / ".fg(MUTED));
+        }
+        let value = sample.and_then(|s| s.load).map(|v| v[index]);
+        let color = value.map_or(MUTED, |v| load_color(v, cores));
+        line.push_span(
+            value
+                .map_or_else(|| "-".into(), |v| format!("{v:.2}"))
+                .fg(color),
+        );
+    }
+    line.push_span("  (1, 5, 15 minutes)".fg(MUTED));
+    let room = (area.width as usize).saturating_sub(line.width() + 3);
+    if room >= MIN_TREND {
+        line.push_span(divider(false));
+        let label = if room >= 30 { "Last minute  " } else { "" };
+        line.push_span(label.fg(MUTED));
+        let bars = trend_width(room - label.len());
+        line.push_span(app.load_history.sparkline(bars).fg(TREND_COLOR));
+    }
+    frame.render_widget(line, area);
+}
+fn process_line(frame: &mut Frame, app: &App, area: Rect) {
+    let mut counts = [0; 4];
+    let mut threads = 0i64;
+    for p in app.processes() {
+        counts[match p.status {
+            ProcessStatus::Runnable => 0,
+            ProcessStatus::Sleeping => 1,
+            ProcessStatus::Stopped => 2,
+            _ => 3,
+        }] += 1;
+        threads += i64::from(p.threads);
+    }
+    let [r, w, t, o] = counts;
+    let mut line = rail("Processes", Color::LightBlue);
+    if app.snapshot.as_ref().is_none_or(|s| s.processes.is_none()) {
+        line.push_span("Waiting for process data".fg(MUTED));
+    } else {
+        let rule = divider(area.width < 90);
+        let fields = [
+            ("Runnable", r, Color::LightGreen),
+            ("Sleeping", w, Color::Gray),
+            ("Stopped", t, Color::LightYellow),
+            ("Other", o, Color::Gray),
+        ];
+        metric(
+            &mut line,
+            "Total",
+            app.processes().len().to_string(),
+            Color::White,
+        );
+        let spacing = if area.width < 90 { " " } else { "  " };
+        let mut first_state = true;
+        let reserved = rule.width() + "Threads ".len() + threads.to_string().len();
+        for (label, count, color) in fields {
+            let value = count.to_string();
+            let gap = if first_state {
+                rule.width()
+            } else {
+                spacing.len()
+            };
+            if line.width() + gap + label.len() + 1 + value.len() + reserved <= area.width as usize
+            {
+                if first_state {
+                    line.push_span(rule.clone());
+                    first_state = false;
+                } else {
+                    line.push_span(spacing);
+                }
+                metric(
+                    &mut line,
+                    label,
+                    value,
+                    if count == 0 { MUTED } else { color },
+                );
+            }
+        }
+        if line.width() + reserved <= area.width as usize {
+            line.push_span(rule);
+            metric(&mut line, "Threads", threads.to_string(), Color::White);
+        }
+    }
+    let samples = app.cpu_history.len().min(app.mem_history.len());
+    let progress = format!("History {samples} / {SECONDS} seconds");
+    if samples < SECONDS && line.width() + 3 + progress.len() <= area.width as usize {
+        line.push_span(divider(false));
+        line.push_span(progress.fg(MUTED));
+    }
+    frame.render_widget(line, area);
+}
+fn render_summary(frame: &mut Frame, app: &App, area: Rect, cpu_area: Rect, mem_area: Rect) {
+    if area.is_empty() {
+        return;
+    }
+    let charts = !cpu_area.is_empty();
+    let sample = app.snapshot.as_ref();
+    let (separator, mut load_width) = match area.width {
         100.. => (" │ ", (area.width - 66).clamp(32, 61)),
         80..=99 => (" ", (area.width - 57).clamp(20, 34)),
         _ => (" ", 20),
@@ -258,7 +683,9 @@ fn render_summary(frame: &mut Frame, app: &App, area: Rect, show_history_progres
             } else {
                 format!("{used}{used_unit}/{total}{total_unit}")
             };
-            let amount = if area.width < 80 {
+            let amount = if charts {
+                amount
+            } else if area.width < 80 {
                 format!(" {amount}")
             } else {
                 format!(" ({amount})")
@@ -271,14 +698,63 @@ fn render_summary(frame: &mut Frame, app: &App, area: Rect, show_history_progres
         .and_then(|s| s.swap)
         .map_or_else(|| "-".to_owned(), |bytes| format_bytes(bytes, 1));
 
+    let mut chart_summary = String::new();
+    if charts {
+        let cores = sample.map_or_else(String::new, |s| {
+            format!(
+                "{} core{}",
+                s.logical_cpus,
+                if s.logical_cpus == 1 { "" } else { "s" }
+            )
+        });
+        chart_heading(frame, cpu_area, "CPU", CPU, &cpu, &cores);
+        chart_heading(
+            frame,
+            mem_area,
+            "Memory",
+            MEM,
+            &memory_percent,
+            &memory_amount,
+        );
+        if frame.area().height >= 18 {
+            load_line(frame, app, area);
+            return;
+        } else {
+            let up = sample.and_then(|s| s.system.uptime).map_or_else(
+                || "-".into(),
+                |n| format!("{}d {:02}h {:02}m", n / 86400, n / 3600 % 24, n / 60 % 60),
+            );
+            chart_summary = format!("Swap {swap}  Uptime {up}");
+            if area.width < 72 {
+                chart_summary = format!("Swap {swap}  Up {up}");
+            }
+            // Reserve a fixed slot so the trend doesn't shift as swap usage changes.
+            load_width = area
+                .width
+                .saturating_sub(if area.width < 72 { 30 } else { 36 });
+        }
+    }
+    if area.width < 60 {
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                "CPU ".cyan(),
+                cpu.into(),
+                "  Memory ".magenta(),
+                memory_percent.into(),
+                memory_amount.dim(),
+            ])),
+            area,
+        );
+        return;
+    }
     let load_width = area.width.min(load_width);
-    let label = "LOAD ";
+    let label = "Load ";
     let periods = "1/5/15";
     let load_separator = " / ";
     let show_periods = load_width >= 29;
     // Reserve the trend width within the fixed LOAD region.
     let readout_width = 31 + load_width.saturating_sub(32).min(12) / 2;
-    let trend_width = load_width.saturating_sub(readout_width).min(24);
+    let trend_width = trend_width(usize::from(load_width.saturating_sub(readout_width))) as u16;
     let trend_gap = u16::from(trend_width > 0);
     let max_text_width = load_width - trend_width - trend_gap;
     let reserved = label.len()
@@ -325,7 +801,7 @@ fn render_summary(frame: &mut Frame, app: &App, area: Rect, show_history_progres
             area.height,
         );
         let trend = app.load_history.sparkline(usize::from(trend_width));
-        frame.render_widget(Paragraph::new(trend).fg(Color::Green), trend_area);
+        frame.render_widget(Paragraph::new(trend).fg(TREND_COLOR), trend_area);
     }
     let metrics_area = Rect::new(
         area.x + load_width,
@@ -333,6 +809,13 @@ fn render_summary(frame: &mut Frame, app: &App, area: Rect, show_history_progres
         area.width - load_width,
         area.height,
     );
+    if charts {
+        frame.render_widget(
+            Paragraph::new(chart_summary.gray()).right_aligned(),
+            metrics_area,
+        );
+        return;
+    }
     let separator = Span::styled(separator, Style::new().dark_gray());
     let muted = Style::new().fg(Color::Gray);
     let mut line = Line::from(vec![
@@ -340,12 +823,15 @@ fn render_summary(frame: &mut Frame, app: &App, area: Rect, show_history_progres
         Span::styled("CPU ", Style::new().fg(CPU).bold()),
         Span::raw(cpu),
         separator.clone(),
-        Span::styled("MEM ", Style::new().fg(MEM).bold()),
+        Span::styled("Memory ", Style::new().fg(MEM).bold()),
         Span::raw(memory_percent),
         Span::styled(memory_amount, secondary),
         separator,
-        Span::styled(format!("SWAP {swap}"), muted),
+        Span::styled(format!("Swap {swap}"), muted),
     ]);
+    if line.width() > metrics_area.width as usize {
+        line.spans.remove(6);
+    }
     if let Some(sample) = sample {
         let unit = if sample.logical_cpus == 1 {
             "core"
@@ -353,24 +839,11 @@ fn render_summary(frame: &mut Frame, app: &App, area: Rect, show_history_progres
             "cores"
         };
         let cores = format!(" {} {unit}", sample.logical_cpus);
-        if line.width() + cores.len() <= usize::from(metrics_area.width) {
+        if area.width >= 100 && line.width() + cores.len() <= usize::from(metrics_area.width) {
             line.spans.insert(3, Span::styled(cores, muted));
         }
     }
-    let samples = app.cpu_history.len().min(app.mem_history.len());
-    let metrics_width = line.width();
     frame.render_widget(Paragraph::new(line), metrics_area);
-    if show_history_progress && samples < SECONDS {
-        let progress = format!("History {samples}/{SECONDS}s");
-        let width = progress.len() as u16;
-        if metrics_width + usize::from(width) + 3 <= usize::from(metrics_area.width) {
-            let progress_area = Rect::new(area.right() - width, area.y, width, 1);
-            frame.render_widget(
-                Paragraph::new(progress).style(Style::new().dim()),
-                progress_area,
-            );
-        }
-    }
 }
 
 fn load_color(load: f64, logical_cpus: usize) -> Color {
@@ -410,7 +883,13 @@ fn chart(
         return inner;
     }
     let show_axis = inner.height >= 2 && inner.width >= 16;
-    let gutter = if show_axis { 5 } else { 0 };
+    let gutter = if !show_axis {
+        0
+    } else if history.bounds.is_some() {
+        11
+    } else {
+        5
+    };
     let plot = Rect::new(
         inner.x + gutter,
         inner.y,
@@ -420,17 +899,25 @@ fn chart(
     let buffer = frame.buffer_mut();
     if show_axis {
         let label = Style::new().fg(Color::DarkGray);
-        buffer.set_string(inner.x, plot.y, "100%", label);
-        buffer.set_string(inner.x + 2, plot.bottom() - 1, "0%", label);
+        if let Some((lo, hi)) = history.bounds {
+            buffer.set_string(inner.x, plot.y, format_bytes(hi, 2), label);
+            buffer.set_string(inner.x, plot.bottom() - 1, format_bytes(lo, 2), label);
+        } else {
+            buffer.set_string(inner.x, plot.y, "100%", label);
+            buffer.set_string(inner.x + 2, plot.bottom() - 1, "0%", label);
+        }
     }
 
     if pixel_chart {
         return plot;
     }
-    if plot.height == BANDED_PLOT_ROWS && plot.width >= 32 {
+    if history.bounds.is_none() && plot.height == BANDED_PLOT_ROWS && plot.width >= 32 {
         render_banded_dots(buffer, plot, history);
     } else {
         render_compact_dots(buffer, plot, history);
+    }
+    if history.bounds.is_some() {
+        buffer.set_style(plot, Style::new().fg(crate::history::MEMORY_COLOR));
     }
     plot
 }
@@ -504,15 +991,17 @@ fn render_compact_dots(buffer: &mut Buffer, plot: Rect, history: &History) {
     }
 }
 
-fn process_widths(viewport_width: u16, command_width: usize) -> [usize; 8] {
-    let compact = viewport_width < 76;
+fn process_widths(viewport_width: u16, command_width: usize) -> [usize; 10] {
+    let compact = viewport_width < 110;
     let mut widths = [
         if compact { 6 } else { 7 },
         if compact { 10 } else { 18 },
         6,
         9,
+        7,
         8,
-        4,
+        8,
+        9,
         if compact { 6 } else { 11 },
         0,
     ];
@@ -572,15 +1061,17 @@ fn render_processes(frame: &mut Frame, area: Rect, app: &App) {
         offset,
         [
             &label("PID", Sort::Pid),
-            &label("NAME", Sort::Name),
+            &label("Name", Sort::Name),
             &label("CPU%", Sort::Cpu),
-            &label("MEM", Sort::Memory),
-            "STATE",
-            "THR",
-            "USER",
+            &label("Memory", Sort::Memory),
+            "Memory%",
+            &label("State", Sort::State),
+            &label("Threads", Sort::Threads),
+            &label("CPU time", Sort::Time),
+            "User",
             COMMAND_LABEL,
         ],
-        Style::new().fg(Color::White).bg(Color::DarkGray).bold(),
+        [Style::new().fg(Color::White).bg(Color::DarkGray).bold(); 10],
     );
 
     let highlight = Style::new()
@@ -599,6 +1090,10 @@ fn render_processes(frame: &mut Frame, area: Rect, app: &App) {
         } else {
             Style::new()
         };
+        let selected = Some(row) == app.table.selected();
+        let mut styles = [style; 10];
+        styles[2] = style.patch(cpu_style(process, selected));
+        styles[5] = style.patch(state_style(process.status, selected));
         let memory = process.mem.map(|bytes| format_bytes(bytes, 2));
         render_process_row(
             buffer,
@@ -608,14 +1103,23 @@ fn render_processes(frame: &mut Frame, area: Rect, app: &App) {
             [
                 &process.id.pid.to_string(),
                 &process.name,
-                &format!("{:.1}", process.cpu),
+                &format!(
+                    "{}{:>5.1}",
+                    if process.metrics.hot { "!" } else { " " },
+                    process.cpu
+                ),
                 memory.as_deref().unwrap_or("-"),
+                &process
+                    .metrics
+                    .percent
+                    .map_or_else(|| "-".into(), |p| format!("{p:.1}")),
                 process.status.label(),
                 &process.threads.to_string(),
+                &time_text(process.metrics.time()),
                 &process.user,
                 &process.display_command(),
             ],
-            style,
+            styles,
         );
     }
     if let Some(message) = empty
@@ -631,12 +1135,12 @@ fn render_processes(frame: &mut Frame, area: Rect, app: &App) {
 fn render_process_row(
     buffer: &mut Buffer,
     row: Rect,
-    widths: [usize; 8],
+    widths: [usize; 10],
     offset: usize,
-    fields: [&str; 8],
-    style: Style,
+    fields: [&str; 10],
+    styles: [Style; 10],
 ) {
-    buffer.set_style(row, style);
+    buffer.set_style(row, styles[0]);
     let viewport_end = offset + usize::from(row.width);
     let mut column = 0;
     for (index, (field, width)) in fields.into_iter().zip(widths).enumerate() {
@@ -653,7 +1157,7 @@ fn render_process_row(
             } else {
                 Cow::Borrowed(field)
             };
-            render_process_field(buffer, field_area, &field, start - column, style);
+            render_process_field(buffer, field_area, &field, start - column, styles[index]);
         }
         column += width + 1;
     }
@@ -725,9 +1229,10 @@ fn footer_line(app: &App, width: usize) -> Line<'_> {
         ("/", "Search"),
         ("Enter", "Details"),
         ("←/→", "Scroll"),
-        ("c", "PID"),
-        ("C", "Cmd"),
         ("s", "Sort"),
+        ("r", "Reverse"),
+        ("c", "Copy ID"),
+        ("C", "Copy command"),
         ("Space", pause_action),
         ("q", "Quit"),
     ];
@@ -751,8 +1256,10 @@ fn footer_line(app: &App, width: usize) -> Line<'_> {
             &[
                 ("Enter", "Details"),
                 ("←/→", "Scroll"),
-                ("c", "PID"),
-                ("C", "Cmd"),
+                ("s", "Sort"),
+                ("r", "Reverse"),
+                ("c", "Copy ID"),
+                ("C", "Copy command"),
                 ("Esc", "Clear"),
             ],
         )
@@ -805,7 +1312,7 @@ fn render_overlay(frame: &mut Frame, area: Rect, overlay: &Overlay, detail_open:
             vec![
                 Line::from("↑ ↓ / j k       Scroll"),
                 Line::from("PgUp / PgDn     Scroll by one page"),
-                Line::from("c               Copy PID"),
+                Line::from("c               Copy process ID"),
                 Line::from("C               Copy full command"),
                 Line::from("p               Pause process (SIGSTOP)"),
                 Line::from("R               Resume process (SIGCONT)"),
@@ -824,25 +1331,29 @@ fn render_overlay(frame: &mut Frame, area: Rect, overlay: &Overlay, detail_open:
                 Line::from("← / → / swipe   Scroll columns"),
                 Line::from("g / G           First / last"),
                 Line::from("PgUp / PgDn     Page"),
-                Line::from("s / r           Cycle sort / reverse"),
+                Line::from("s / r           Change sort field / reverse order"),
                 Line::from("/               Search by name or PID"),
                 Line::from("Enter / Esc     Apply / clear search"),
                 Line::from("Enter           Open process details"),
-                Line::from("c               Copy PID"),
+                Line::from("c               Copy process ID"),
                 Line::from("C               Copy full command"),
                 Line::from("x               Terminate (SIGTERM)"),
                 Line::from("K               Force kill (SIGKILL)"),
                 Line::from("Space           Pause / resume"),
                 Line::from("? / Esc         Close help"),
                 Line::from("q / Ctrl-C      Quit"),
-                Line::from("Missing MEM? Try sudo for broader task access.").dark_gray(),
+                Line::from("CPU colors      Yellow ≥0.5 / orange ≥0.9 core"),
+                Line::from("Red ≥2 cores    ! ≥0.9 core for 3 samples"),
+                Line::from("A dash means the value is unavailable.").dark_gray(),
             ],
         ),
         Overlay::Confirm { id, name, signal } => (
-            "Confirm signal",
+            "Confirm action",
             vec![
-                Line::from(format!("{} → PID {} · {}", signal.name(), id.pid, name)),
-                Line::from("y send  ·  n / Esc cancel").yellow(),
+                Line::from(format!("{} process {}?", signal.action(), id.pid)).bold(),
+                Line::from(name.clone()),
+                Line::from(format!("Signal: {}", signal.name())).gray(),
+                Line::from("y Confirm  ·  n / Esc Cancel").yellow(),
             ],
         ),
     };

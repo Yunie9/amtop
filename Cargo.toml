@@ -1,6 +1,6 @@
 [package]
 name = "amtop"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "amtop = top + ps + kill. A beautiful macOS terminal activity monitor and process manager. Monitor CPU and memory, inspect and control processes in one TUI."
 

@@ -18,7 +18,7 @@ fn footer_separates_shortcuts_and_keeps_each_group_intact() {
     let text: String = (0..80).map(|x| buffer[(x, y)].symbol()).collect();
     assert_eq!(
         text.trim_end(),
-        "? Help │ / Search │ Enter Details │ ←/→ Scroll │ c PID │ C Cmd │ s Sort"
+        "? Help │ / Search │ Enter Details │ ←/→ Scroll │ s Sort │ r Reverse │ c Copy ID"
     );
     assert_eq!(buffer[(0, y)].fg, Color::LightYellow);
     assert!(buffer[(0, y)].modifier.contains(Modifier::BOLD));
@@ -33,12 +33,14 @@ fn detail_scroll_keeps_process_identity_visible_to_the_end_of_a_long_command() {
     let mut app = App::default();
     let command = format!("{}FINAL_TAIL", "界".repeat(18 * 80));
     app.update(Snapshot {
+        system: Default::default(),
         cpu: None,
         logical_cpus: 1,
         mem: None,
         swap: None,
         load: None,
         processes: Some(vec![Process {
+            metrics: Default::default(),
             id: Identity::test(4321, 1),
             parent_pid: 100,
             name: "worker".to_owned(),
@@ -57,7 +59,14 @@ fn detail_scroll_keeps_process_identity_visible_to_the_end_of_a_long_command() {
         let mut bounds = (0, 0);
         terminal
             .draw(|frame| {
-                bounds = render_detail(frame, app, app.detail.as_ref().unwrap());
+                bounds = render_detail(
+                    frame,
+                    app,
+                    app.detail.as_ref().unwrap(),
+                    &app.detail_plots(),
+                    false,
+                )
+                .0;
             })
             .unwrap();
         let buffer = terminal.backend().buffer();
@@ -69,8 +78,8 @@ fn detail_scroll_keeps_process_identity_visible_to_the_end_of_a_long_command() {
     };
     let ((limit, page_rows), top) = draw(&mut terminal, &app);
     assert!(limit > page_rows);
-    assert!(top.contains("PID 4321   PPID 100"));
-    assert!(top.contains("Physical MEM 42.0MB"));
+    assert!(top.contains("PID 4321   Parent 100"));
+    assert!(top.contains("Physical memory 42.0MB"));
     assert!(top.contains("State STOPPED"));
     assert!(!top.contains("FINAL_TAIL"));
 
@@ -84,14 +93,14 @@ fn detail_scroll_keeps_process_identity_visible_to_the_end_of_a_long_command() {
     assert!(sleeping.contains("FINAL_TAIL"));
 
     app.detail.as_mut().unwrap().available = false;
-    app.show_notice("Sent SIGTERM to PID 4321".to_owned(), None);
+    app.show_notice("Sent SIGTERM to PID 4321".to_owned());
     let (_, bottom) = draw(&mut terminal, &app);
     assert!(bottom.contains("Process details · PID 4321"));
     assert!(bottom.contains("FINAL_TAIL"));
     assert!(bottom.contains("Process unavailable · last sample"));
     assert!(bottom.contains("Sent SIGTERM to PID 4321"));
-    assert!(bottom.contains("p SIGSTOP │ R SIGCONT"));
-    assert!(bottom.contains("x SIGTERM │ K SIGKILL"));
+    assert!(bottom.contains("p Pause │ R Resume"));
+    assert!(bottom.contains("x End │ K Force quit"));
     assert!(bottom.contains("Esc Back │ ? Help"));
 }
 
@@ -99,7 +108,7 @@ fn detail_scroll_keeps_process_identity_visible_to_the_end_of_a_long_command() {
 fn summary_reserves_load_width_across_sample_counts_and_values() {
     for (width, cpu_column) in [(65, 21), (86, 30), (130, 64)] {
         let mut app = App::default();
-        let mut terminal = Terminal::new(TestBackend::new(width, 44)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(width, 11)).unwrap();
         for (load, sample_count) in [
             ([4.43, 4.45, 4.97], 1),
             ([12.05, 15.0, 38.7], 59),
@@ -107,6 +116,7 @@ fn summary_reserves_load_width_across_sample_counts_and_values() {
         ] {
             for _ in 0..sample_count {
                 app.update(Snapshot {
+                    system: Default::default(),
                     cpu: Some(17.0),
                     logical_cpus: 10,
                     mem: Some((13 * (1 << 30) + (1 << 29), 16 * (1 << 30))),
@@ -124,14 +134,14 @@ fn summary_reserves_load_width_across_sample_counts_and_values() {
             let summary: String = (0..width).map(|x| buffer[(x, 0)].symbol()).collect();
             let (load_area, metrics) = summary.split_once("CPU").unwrap();
             assert_eq!(load_area.chars().count(), cpu_column, "{summary}");
-            assert!(load_area.starts_with("LOAD "), "{summary}");
+            assert!(load_area.starts_with("Load "), "{summary}");
             assert_eq!(buffer[(0, 0)].fg, LOAD);
             assert_eq!(load_area.contains(" (1/5/15)"), width >= 80, "{summary}");
             if sample_count == 1 {
                 let expected = match width {
-                    100.. => "LOAD 4.43 / 4.45 / 4.97 (1/5/15)",
-                    80..=99 => "LOAD 4.4 / 4.5 / 5.0 (1/5/15)",
-                    _ => "LOAD 4.4 / 4.5 / 5.0",
+                    100.. => "Load 4.43 / 4.45 / 4.97 (1/5/15)",
+                    80..=99 => "Load 4.4 / 4.5 / 5.0 (1/5/15)",
+                    _ => "Load 4.4 / 4.5 / 5.0",
                 };
                 assert!(load_area.starts_with(expected), "{summary}");
                 if width >= 100 {
@@ -142,9 +152,9 @@ fn summary_reserves_load_width_across_sample_counts_and_values() {
                 }
             }
             let memory = if width < 80 {
-                "MEM 84.4% 13.50/16.00GB"
+                "Memory 84.4%"
             } else {
-                "MEM 84.4% (13.50/16.00GB)"
+                "Memory 84.4% (13.50/16.00GB)"
             };
             assert!(metrics.contains(memory), "{summary}");
             if let Some((load_prefix, _)) = load_area.split_once("(1/5/15)") {
@@ -160,9 +170,13 @@ fn summary_reserves_load_width_across_sample_counts_and_values() {
                     assert_eq!(period_style.fg, mem_style.fg);
                 }
             }
-            assert!(metrics.contains("SWAP 1.0GB"), "{summary}");
-            assert_eq!(metrics.contains("17.0% 10 cores"), width >= 86, "{summary}");
-            for field in ["SWAP 1.0GB", "10 cores"] {
+            assert!(metrics.contains("Swap 1.0GB"), "{summary}");
+            assert_eq!(
+                metrics.contains("17.0% 10 cores"),
+                width >= 100,
+                "{summary}"
+            );
+            for field in ["Swap 1.0GB", "10 cores"] {
                 if let Some((prefix, _)) = summary.split_once(field) {
                     let first = prefix.chars().count() as u16;
                     for x in first..first + field.len() as u16 {
@@ -259,22 +273,24 @@ fn side_by_side_graphs_leave_room_for_the_process_table() {
         assert_eq!(cpu.width + 1 + mem.width, width);
         assert!(cpu.width.abs_diff(mem.width) <= 1);
         assert_eq!((cpu.height, mem.height), (graph_rows, graph_rows));
-        assert_eq!(processes.height, height - 2 - graph_rows);
+        assert_eq!(processes.height, height - 1 - summary.height - graph_rows);
     }
 }
 
 #[test]
 fn process_columns_scroll_together_and_stop_at_the_truncated_command() {
-    let viewport = Rect::new(0, 0, 45, 2);
+    let viewport = Rect::new(0, 0, 54, 2);
     let command = format!("{}尾🙂", "x".repeat(70_000));
     let mut app = App::default();
     app.update(Snapshot {
+        system: Default::default(),
         cpu: None,
         logical_cpus: 1,
         mem: None,
         swap: None,
         load: None,
         processes: Some(vec![Process {
+            metrics: Default::default(),
             id: Identity::test(4242, 1),
             parent_pid: 1,
             name: "amtop".to_owned(),
@@ -304,10 +320,10 @@ fn process_columns_scroll_together_and_stop_at_the_truncated_command() {
             .collect::<String>()
     };
     assert_eq!(
-        row(0).split_whitespace().take(5).collect::<Vec<_>>(),
-        ["PID", "NAME", "CPU%↓", "MEM", "STATE"]
+        row(0).split_whitespace().take(6).collect::<Vec<_>>(),
+        ["PID", "Name", "CPU%↓", "Memory", "Memory%", "State"]
     );
-    assert_eq!(row(1).split_whitespace().nth(4), Some("SLEEPING"));
+    assert_eq!(row(1).split_whitespace().nth(5), Some("SLEEPING"));
 
     let command_index = widths.len() - 1;
     let command_start = widths[..command_index].iter().sum::<usize>() + command_index;
@@ -388,6 +404,15 @@ fn side_by_side_graphs_render_ten_vertical_bands_in_five_plot_rows() {
 #[test]
 fn partial_history_stays_on_the_right_of_the_fixed_scale() {
     let mut app = App::default();
+    app.update(Snapshot {
+        system: Default::default(),
+        cpu: None,
+        mem: None,
+        load: None,
+        logical_cpus: 10,
+        swap: None,
+        processes: Some(vec![]),
+    });
     // CPU needs a baseline, so it starts one sample after memory.
     app.cpu_history.push(30.0);
     app.mem_history.push(85.0);
@@ -400,9 +425,9 @@ fn partial_history_stays_on_the_right_of_the_fixed_scale() {
     let buffer = terminal.backend().buffer();
     let [summary, ..] = sections(buffer.area);
     let summary_text: String = (summary.left()..summary.right())
-        .map(|x| buffer[(x, summary.top())].symbol())
+        .map(|x| buffer[(x, summary.bottom() - 1)].symbol())
         .collect();
-    assert!(summary_text.contains("History 1/60s"));
+    assert!(summary_text.contains("History 1 / 60 seconds"));
     for graph in plots {
         let baseline = graph.bottom() - 1;
         let occupied: Vec<_> = (graph.left()..graph.right())
@@ -443,4 +468,187 @@ fn compact_graphs_preserve_all_ten_sample_bands() {
             assert_eq!(colors, DOT_COLORS);
         }
     }
+}
+
+#[test]
+fn review_sizes_and_state_palette() {
+    let states = [
+        ProcessStatus::Runnable,
+        ProcessStatus::Starting,
+        ProcessStatus::Sleeping,
+        ProcessStatus::Stopped,
+        ProcessStatus::Unknown,
+    ];
+    let colors: std::collections::HashSet<_> = states
+        .map(|s| state_style(s, false).fg)
+        .into_iter()
+        .collect();
+    assert_eq!(colors.len(), 5);
+    for (w, h, min) in [
+        (140, 40, 28),
+        (120, 30, 18),
+        (80, 24, 13),
+        (60, 18, 9),
+        (40, 10, 7),
+    ] {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| {
+            let app = App::default();
+            let plots = render(f, &app, false);
+            assert!(process_area(f.area()).height > min);
+            assert_eq!(plots[0].is_empty(), w < 60);
+        })
+        .unwrap();
+    }
+}
+
+#[test]
+fn cpu_color_tracks_logical_cores() {
+    let mut p = crate::collect::Process {
+        id: Identity::test(42, 1),
+        parent_pid: 1,
+        name: "busy".into(),
+        cpu: 0.,
+        mem: None,
+        threads: 1,
+        user: "demo".into(),
+        command: None,
+        status: ProcessStatus::Runnable,
+        metrics: Default::default(),
+    };
+    for n in [8, 10, 16] {
+        p.metrics.cores = n;
+        p.metrics.valid = true;
+        for (value, expected) in [
+            (49., None),
+            (50., Some(Color::LightYellow)),
+            (89., Some(Color::LightYellow)),
+            (90., Some(Color::Rgb(255, 165, 90))),
+            (199., Some(Color::Rgb(255, 165, 90))),
+            (200., Some(Color::Rgb(255, 113, 111))),
+        ] {
+            p.cpu = value / n as f64;
+            assert_eq!(cpu_style(&p, false).fg, expected);
+        }
+        p.metrics.valid = false;
+        assert_eq!(cpu_style(&p, true).fg, None);
+    }
+}
+
+#[test]
+fn dashboard_moves_metrics_into_borders_and_keeps_them_on_small_screens() {
+    let mut app = App::default();
+    for _ in 0..60 {
+        app.update(Snapshot {
+            system: crate::collect::System {
+                uptime: Some(90000),
+                now: Some(1700000000),
+                swap_total: Some(2 << 30),
+                ..Default::default()
+            },
+            cpu: Some(47.8),
+            logical_cpus: 10,
+            mem: Some((13517 << 20, 16 << 30)),
+            swap: Some(1 << 30),
+            load: Some([3.48, 3.71, 3.56]),
+            processes: Some(vec![]),
+        });
+    }
+    for (w, h) in [
+        (140, 40),
+        (120, 30),
+        (80, 24),
+        (60, 18),
+        (40, 10),
+        (120, 10),
+    ] {
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        t.draw(|f| {
+            render(f, &app, false);
+        })
+        .unwrap();
+        let b = t.backend().buffer();
+        let row = |y: u16| (0..w).map(|x| b[(x, y)].symbol()).collect::<String>();
+        let top = row(0);
+        let [_, cpu, mem, _, _] = sections(b.area);
+        if cpu.is_empty() {
+            assert!(
+                top.contains("CPU 47.8%") && top.contains("Memory 82.5%"),
+                "{top}"
+            );
+            continue;
+        }
+        assert!(
+            !top.contains("CPU")
+                && !top.contains("MEM")
+                && top.contains("Swap")
+                && top.contains("1d 01h 00m"),
+            "{top}"
+        );
+        assert!(top.contains("◈ amtop") && top.contains("1.00GB"));
+        assert_eq!(b[(2, 0)].fg, Color::Rgb(94, 234, 212));
+        assert_eq!(b[(4, 0)].fg, Color::Rgb(230, 237, 243));
+        assert_eq!(b[(6, 0)].fg, b[(2, 0)].fg);
+        assert_eq!(b[(4, 0)].bg, Color::Reset);
+        if w >= 80 {
+            assert!(top.contains("1.00GB / 2.00GB"));
+        }
+        for y in 0..3 {
+            assert_eq!(b[(13, y)].symbol(), "│");
+            assert!(
+                row(y).matches('│').count() >= if y == 1 { 1 } else { 3 },
+                "{}",
+                row(y)
+            );
+            assert!(!row(y).trim_end().ends_with('│'));
+        }
+        assert!(
+            row(1).contains("3.48 / 3.71 / 3.56  (1, 5, 15 minutes)") && row(2).contains("Threads")
+        );
+        if w >= 100 {
+            assert!(top.contains("System started "));
+            assert_eq!(top.matches('│').count(), 3);
+            assert!(top.contains("  Uptime "));
+            assert!(row(2).contains("Runnable 0  Sleeping 0  Stopped 0  Other 0"));
+            assert_eq!(row(2).matches('│').count(), 3);
+        }
+        assert!(row(1).starts_with(" Load average") && row(2).starts_with(" Processes"));
+        let titles = row(cpu.y);
+        for part in ["CPU 47.8%", "10 cores", "82.5%"] {
+            assert!(titles.contains(part), "{titles}");
+        }
+        if w >= 80 {
+            assert!(titles.contains("13.20/16.00GB"), "{titles}");
+        }
+        for area in [cpu, mem] {
+            assert_eq!(b[(area.right() - 1, area.y)].symbol(), "┐");
+        }
+        assert!(b[(cpu.x + 8, cpu.y)].modifier.contains(Modifier::BOLD));
+        let bars = (0..w).filter(|&x| b[(x, 1)].fg == TREND_COLOR).count();
+        assert!(bars == 0 || (12..=28).contains(&bars));
+        if w >= 120 {
+            assert_eq!(bars, 28);
+        }
+        if w == 60 {
+            assert_eq!(bars, 0);
+        }
+    }
+}
+
+#[test]
+fn trend_limits_leave_room_for_the_numbers() {
+    assert_eq!(trend_width(11), 0);
+    assert_eq!(trend_width(12), 12);
+    assert_eq!(trend_width(22), 22);
+    assert_eq!(trend_width(200), 28);
+}
+
+#[test]
+fn signal_notice_returns_to_shortcuts_without_keyboard_input() {
+    let mut app = App::default();
+    let shortcuts = footer_line(&app, 120).to_string();
+    app.show_notice("Sent SIGSTOP to PID 42".to_owned());
+    assert!(footer_line(&app, 120).to_string().contains("SIGSTOP"));
+    assert!(app.expire_notice(std::time::Instant::now() + std::time::Duration::from_secs(4)));
+    assert_eq!(footer_line(&app, 120).to_string(), shortcuts);
 }
